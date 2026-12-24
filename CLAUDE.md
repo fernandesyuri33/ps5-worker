@@ -16,8 +16,9 @@ what is pending.
   `ps5ctl.py` (CLI client), `test_host.py`, `test_console.py`
 - `mcp-server/` — `src/protocol.ts` (protocol client), `src/index.ts`
   (tools), `test/`
-- `probes/` — payloads that check what the console allows; findings go in
-  `probes/RESULTS.md`
+- `probes/` — payloads that check what the console allows (`p*.c`);
+  findings go in `probes/RESULTS.md`. Also the small test jobs that the
+  console tests run (`job_*.c`)
 - `vendor/quickjs/` — unmodified upstream QuickJS-ng; do not edit it
 - `vendor/sdk-dl/` — ps5-payload-sdk, downloaded by `scripts/fetch-sdk.sh`,
   not in git

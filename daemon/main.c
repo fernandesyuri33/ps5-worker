@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -32,10 +33,12 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 #ifdef __PROSPERO__
 #include <sys/param.h>
 #include <sys/cpuset.h>
+#include <sys/event.h>
 #include <sys/proc.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
@@ -46,6 +49,10 @@ int sceKernelGetCpuTemperature(int *);
 int sceKernelGetSocSensorTemperature(int, int *);
 int sceKernelAvailableFlexibleMemorySize(size_t *);
 int sceKernelConfiguredFlexibleMemorySize(size_t *);
+#endif
+
+#ifndef __PROSPERO__
+#include <dirent.h>
 #endif
 
 #include "daemon.h"
@@ -61,6 +68,7 @@ int sceKernelConfiguredFlexibleMemorySize(size_t *);
 static const char *g_root = "/data/"; /* uploads must land under this */
 static int g_port = PS5D_PORT;
 static int g_loader_port = PS5D_LOADER_PORT;
+static pid_t g_loader_pid; /* the ELF loader: our parent, and the jobs' */
 
 static volatile int g_stop;
 static volatile int g_srv = -1; /* listening socket */
@@ -285,7 +293,196 @@ static void job_end(void) {
   pthread_mutex_unlock(&g_lock);
 }
 
+/* ------------------------------------------------------ job processes */
+
+/* The loader starts an ELF job as a child of its own, so the job is the
+   daemon's sibling, not its child: there is no pid handed back and no
+   wait(). What the console does allow (probe 6) is listing processes with
+   their parent, signalling a sibling and watching it for exit. The PC
+   build does the same through /proc, so the logic above is tested there. */
+
+#define MAX_CHILDREN 256
+
+struct job_proc {
+  pid_t pid; /* 0: not identified, so no control over the job */
+  int kq;    /* console: kqueue watching pid, or -1 */
+  int exited;
+  int status_known;
+  int status; /* as wait() reports it */
+};
+
+#ifdef __PROSPERO__
+
+/* Pids whose parent is `parent`. Returns how many, or -1. */
+static int list_children(pid_t parent, pid_t *out, int max) {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+  size_t size = 0;
+  char *buf, *p;
+  int n = 0;
+
+  if (sysctl(mib, 4, NULL, &size, NULL, 0)) return -1;
+  size += size / 4 + 4096;
+  if (!(buf = malloc(size))) return -1;
+  if (sysctl(mib, 4, buf, &size, NULL, 0)) {
+    free(buf);
+    return -1;
+  }
+  for (p = buf; p < buf + size;) {
+    struct kinfo_proc *ki = (struct kinfo_proc *)p;
+    if (ki->ki_structsize <= 0) break;
+    p += ki->ki_structsize;
+    if (ki->ki_ppid == parent && n < max) out[n++] = ki->ki_pid;
+  }
+  free(buf);
+  return n;
+}
+
+static void job_watch(struct job_proc *jp) {
+  struct kevent ev;
+
+  jp->kq = kqueue();
+  if (jp->kq < 0) return;
+  EV_SET(&ev, jp->pid, EVFILT_PROC, EV_ADD, NOTE_EXIT, 0, NULL);
+  if (kevent(jp->kq, &ev, 1, NULL, 0, NULL)) {
+    if (errno == ESRCH) jp->exited = 1; /* gone before we could watch */
+    close(jp->kq);
+    jp->kq = -1;
+  }
+}
+
+/* Updates jp->exited and the exit status. Never blocks. */
+static void job_poll(struct job_proc *jp) {
+  if (jp->exited) return;
+  if (jp->kq >= 0) {
+    struct timespec zero = {0, 0};
+    struct kevent ev;
+
+    if (kevent(jp->kq, NULL, 0, &ev, 1, &zero) == 1 && (ev.fflags & NOTE_EXIT)) {
+      jp->exited = 1;
+      jp->status = (int)ev.data;
+      jp->status_known = 1;
+    }
+  } else if (kill(jp->pid, 0) && errno == ESRCH) {
+    jp->exited = 1;
+  }
+}
+
+#else /* PC */
+
+/* Reads /proc/<pid>/stat. Returns -1 if the process is gone. */
+static int read_proc_stat(pid_t pid, char *state, pid_t *ppid, int *exit_status) {
+  char path[64], buf[2048], *p, *save = NULL;
+  size_t n;
+  FILE *f;
+  int field;
+
+  snprintf(path, sizeof(path), "/proc/%d/stat", (int)pid);
+  if (!(f = fopen(path, "r"))) return -1;
+  n = fread(buf, 1, sizeof(buf) - 1, f);
+  fclose(f);
+  buf[n] = '\0';
+  if (!(p = strrchr(buf, ')'))) return -1; /* the name may hold spaces */
+
+  *state = '?';
+  *ppid = 0;
+  *exit_status = -1;
+  /* Fields after the name: 3 is the state, 4 the parent, 52 the exit
+     status in wait() form. */
+  for (field = 3, p = strtok_r(p + 1, " ", &save); p; field++, p = strtok_r(NULL, " ", &save)) {
+    if (field == 3) *state = p[0];
+    if (field == 4) *ppid = (pid_t)atoi(p);
+    if (field == 52) *exit_status = atoi(p);
+  }
+  return 0;
+}
+
+static int list_children(pid_t parent, pid_t *out, int max) {
+  DIR *dir = opendir("/proc");
+  struct dirent *de;
+  int n = 0;
+
+  if (!dir) return -1;
+  while ((de = readdir(dir))) {
+    char state;
+    pid_t pid, ppid;
+    int status;
+
+    if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+    pid = (pid_t)atoi(de->d_name);
+    if (read_proc_stat(pid, &state, &ppid, &status)) continue;
+    if (ppid == parent && n < max) out[n++] = pid;
+  }
+  closedir(dir);
+  return n;
+}
+
+static void job_watch(struct job_proc *jp) {
+  jp->kq = -1;
+}
+
+static void job_poll(struct job_proc *jp) {
+  char state;
+  pid_t ppid;
+  int status;
+
+  if (jp->exited) return;
+  if (read_proc_stat(jp->pid, &state, &ppid, &status)) {
+    jp->exited = 1; /* already reaped: the status went with it */
+  } else if (state == 'Z' || state == 'X') {
+    jp->exited = 1;
+    jp->status = status;
+    jp->status_known = status >= 0;
+  }
+}
+
+#endif
+
 /* ---------------------------------------------------------------- exec */
+
+#define SPAWN_WAIT_MS 2000 /* how long to look for the job's process */
+#define SPAWN_POLL_MS 5
+#define EXIT_DRAIN_MS 1000 /* output still read after the job has exited */
+#define KILL_WAIT_MS 2000
+
+/* One spawn at a time, so that "the loader's new child" is this job. */
+static pthread_mutex_t g_spawn_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Finds the process the loader started for the ELF it was sent on lfd: the
+   one child of the loader that was not there before. Returns 0 if it
+   cannot be told. An ELF sent to the loader by someone else at the same
+   moment makes two candidates, and then neither is taken. */
+static pid_t find_job(int lfd, const pid_t *before, int nbefore) {
+  int64_t give_up = ps5d_now_ms() + SPAWN_WAIT_MS;
+  pid_t self = getpid();
+  int last_look = 0;
+
+  for (;;) {
+    pid_t now[MAX_CHILDREN];
+    struct pollfd pf = {.fd = lfd, .events = POLLIN};
+    int n = list_children(g_loader_pid, now, MAX_CHILDREN);
+    pid_t found = 0;
+    int count = 0, i, k;
+
+    for (i = 0; i < n; i++) {
+      if (now[i] == self) continue;
+      for (k = 0; k < nbefore && before[k] != now[i]; k++) {}
+      if (k == nbefore) {
+        found = now[i];
+        count++;
+      }
+    }
+    if (count == 1) return found;
+    if (count > 1) {
+      logmsg("exec: %d new processes under the loader, cannot tell which is the job",
+             count);
+      return 0;
+    }
+    if (n < 0 || last_look) return 0;
+    /* Output or end of output means the process exists or is already
+       gone: look once more, then stop. */
+    if (poll(&pf, 1, SPAWN_POLL_MS) > 0 || ps5d_now_ms() >= give_up) last_look = 1;
+  }
+}
 
 /* Returns 0 to keep the connection, -1 to drop it. */
 static int handle_exec(int cfd, uint32_t len) {
@@ -294,11 +491,17 @@ static int handle_exec(int cfd, uint32_t len) {
   uint32_t timeout_ms, left, elf_len;
   size_t n;
   int lfd;
+  uint8_t *elf;
   struct outbuf out = {0};
+  struct job_proc jp = {.kq = -1};
+  pid_t before[MAX_CHILDREN];
+  int nbefore;
   uint8_t flags = 0;
-  int64_t started, deadline;
-  struct pollfd pf[2];
-  int rc;
+  int32_t exit_code = -1;
+  int64_t started, deadline, drain_until = -1;
+  struct pollfd pf[3];
+  int out_eof = 0, client_left = 0;
+  const char *how;
 
   if (len < 4 + 4) {
     if (discard(cfd, len)) return -1;
@@ -316,61 +519,87 @@ static int handle_exec(int cfd, uint32_t len) {
     return send_error(cfd, "exec: payload is not an ELF");
   }
 
+  /* Take the whole ELF from the client first. The console's loader starts
+     the job as soon as the bytes stop coming, without waiting for the end
+     of the stream, so it has to get the ELF in one go, and only after we
+     have noted who its children are. */
+  elf = malloc(elf_len);
+  if (!elf) {
+    if (discard(cfd, left)) return -1;
+    return send_error(cfd, "exec: no memory for an ELF of %u bytes", elf_len);
+  }
+  memcpy(elf, buf, n);
+  if (left && read_full(cfd, elf + n, left)) {
+    free(elf);
+    return -1;
+  }
+
+  pthread_mutex_lock(&g_spawn_lock);
+  nbefore = list_children(g_loader_pid, before, MAX_CHILDREN);
   lfd = connect_local(g_loader_port);
   if (lfd < 0) {
     int e = errno;
-    if (discard(cfd, left)) return -1;
+    pthread_mutex_unlock(&g_spawn_lock);
+    free(elf);
     return send_error(cfd, "exec: cannot reach the ELF loader on 127.0.0.1:%d: %s",
                       g_loader_port, strerror(e));
   }
-
-  /* Relay the ELF to the loader as it arrives. */
-  for (;;) {
-    if (write_full(lfd, buf, n)) {
-      int e = errno;
-      close(lfd);
-      if (discard(cfd, left)) return -1;
-      return send_error(cfd, "exec: the ELF loader stopped reading: %s",
-                        strerror(e));
-    }
-    if (!left) break;
-    n = left < sizeof(buf) ? left : sizeof(buf);
-    if (read_full(cfd, buf, n)) {
-      close(lfd);
-      return -1;
-    }
-    left -= n;
+  if (write_full(lfd, elf, elf_len)) {
+    int e = errno;
+    pthread_mutex_unlock(&g_spawn_lock);
+    close(lfd);
+    free(elf);
+    return send_error(cfd, "exec: the ELF loader stopped reading: %s", strerror(e));
   }
+  free(elf);
   shutdown(lfd, SHUT_WR);
-
   job_begin();
   started = ps5d_now_ms();
   deadline = timeout_ms ? started + timeout_ms : -1;
-  logmsg("exec: started, elf=%u bytes, timeout=%u ms", elf_len, timeout_ms);
+  if (nbefore >= 0) jp.pid = find_job(lfd, before, nbefore);
+  pthread_mutex_unlock(&g_spawn_lock);
+  if (jp.pid) job_watch(&jp);
 
-  /* Collect output until the loader closes its end, which is when the job
-     exits. The client socket is watched too, so a client that goes away
-     stops the wait. */
+  if (jp.pid)
+    logmsg("exec: started, elf=%u bytes, timeout=%u ms, pid %d", elf_len,
+           timeout_ms, (int)jp.pid);
+  else
+    logmsg("exec: started, elf=%u bytes, timeout=%u ms, process not identified",
+           elf_len, timeout_ms);
+
+  /* With the process known, the job ends when the process does. Without
+     it, all there is to go by is the loader closing the output, and a job
+     that outlives its timeout cannot be stopped. The client socket is
+     watched too: a client that goes away ends the job. */
   pf[0].fd = lfd;
   pf[0].events = POLLIN;
   pf[1].fd = cfd;
   pf[1].events = POLLIN;
-  rc = 0;
+  pf[2].fd = jp.kq;
+  pf[2].events = POLLIN;
   for (;;) {
-    int wait = 1000;
+    int64_t now = ps5d_now_ms();
+    int wait = jp.pid ? 100 : 1000;
     int r;
 
-    if (deadline >= 0) {
-      int64_t rem = deadline - ps5d_now_ms();
-      if (rem <= 0) {
-        flags |= PS5D_RES_TIMED_OUT;
-        break;
+    if (jp.pid) job_poll(&jp);
+    if (jp.pid && jp.exited) {
+      if (drain_until < 0) drain_until = now + EXIT_DRAIN_MS;
+      if (out_eof || now >= drain_until) break;
+      if (drain_until - now < wait) wait = (int)(drain_until - now);
+    } else {
+      if (!jp.pid && out_eof) break;
+      if (deadline >= 0) {
+        if (now >= deadline) {
+          flags |= PS5D_RES_TIMED_OUT;
+          break;
+        }
+        if (deadline - now < wait) wait = (int)(deadline - now);
       }
-      if (rem < wait) wait = (int)rem;
     }
 
-    pf[0].revents = pf[1].revents = 0;
-    r = poll(pf, 2, wait);
+    pf[0].revents = pf[1].revents = pf[2].revents = 0;
+    r = poll(pf, 3, wait);
     if (r < 0) {
       if (errno == EINTR) continue;
       break;
@@ -379,7 +608,7 @@ static int handle_exec(int cfd, uint32_t len) {
 
     if (pf[1].revents) {
       if (client_gone(cfd)) {
-        rc = -1;
+        client_left = 1;
         break;
       }
       pf[1].fd = -1; /* next request already queued; stop watching */
@@ -388,22 +617,66 @@ static int handle_exec(int cfd, uint32_t len) {
     if (pf[0].revents) {
       ssize_t k = read(lfd, buf, sizeof(buf));
       if (k < 0 && errno == EINTR) continue;
-      if (k <= 0) break;
-      outbuf_append(&out, buf, k);
+      if (k <= 0) {
+        out_eof = 1;
+        pf[0].fd = -1;
+      } else {
+        outbuf_append(&out, buf, k);
+      }
+    }
+  }
+
+  /* A job that is over time, or that nobody is waiting for, is stopped. */
+  if (jp.pid && !jp.exited && ((flags & PS5D_RES_TIMED_OUT) || client_left)) {
+    if (kill(jp.pid, SIGKILL)) {
+      logmsg("exec: could not stop pid %d: %s", (int)jp.pid, strerror(errno));
+    } else {
+      int64_t until = ps5d_now_ms() + KILL_WAIT_MS;
+      while (!jp.exited && ps5d_now_ms() < until) {
+        usleep(20 * 1000);
+        job_poll(&jp);
+      }
     }
   }
   close(lfd);
+  if (jp.kq >= 0) close(jp.kq);
   job_end();
-  if (out.truncated) flags |= PS5D_RES_TRUNCATED;
 
-  logmsg("exec: %s after %lld ms, output=%zu bytes%s",
-         rc ? "client left" : (flags & PS5D_RES_TIMED_OUT) ? "timed out" : "finished",
-         (long long)(ps5d_now_ms() - started), out.len,
+  if (out.truncated) flags |= PS5D_RES_TRUNCATED;
+  if (flags & PS5D_RES_TIMED_OUT) {
+    if (jp.pid && jp.exited) {
+      exit_code = 124; /* as for scripts */
+      flags |= PS5D_RES_EXIT_KNOWN;
+    } else {
+      flags |= PS5D_RES_STILL_RUNNING;
+    }
+  } else if (jp.pid && jp.exited && jp.status_known) {
+    if (WIFEXITED(jp.status)) exit_code = WEXITSTATUS(jp.status);
+    else if (WIFSIGNALED(jp.status)) exit_code = 128 + WTERMSIG(jp.status);
+    if (exit_code >= 0) flags |= PS5D_RES_EXIT_KNOWN;
+  }
+
+  if (client_left)
+    how = !jp.pid ? "client left, job not stopped" : jp.exited ? "client left, job stopped" : "client left, job would not stop";
+  else if (flags & PS5D_RES_STILL_RUNNING)
+    how = "timed out, job not stopped";
+  else if (flags & PS5D_RES_TIMED_OUT)
+    how = "timed out, job stopped";
+  else
+    how = "finished";
+  logmsg("exec: %s after %lld ms, exit=%d, output=%zu bytes%s", how,
+         (long long)(ps5d_now_ms() - started), (int)exit_code, out.len,
          (flags & PS5D_RES_TRUNCATED) ? " (truncated)" : "");
 
-  if (!rc) rc = send_result(cfd, flags, -1, out.data, out.len);
-  free(out.data);
-  return rc;
+  if (client_left) {
+    free(out.data);
+    return -1;
+  }
+  {
+    int rc = send_result(cfd, flags, exit_code, out.data, out.len);
+    free(out.data);
+    return rc;
+  }
 }
 
 /* ------------------------------------------------------- cpu placement */
@@ -474,6 +747,55 @@ static void setup_cpus(void) {
 }
 #endif
 
+/* Payload threads on the console are SCHED_FIFO, all at priority 700 in a
+   range of 256 to 767 where the larger number gives way (probes 10 and
+   11). A busy thread keeps its CPU: another thread of the same priority
+   that wakes up there waits, for seconds if it has to. That is how script
+   jobs stalled the daemon's own accept loop. So a script runs below
+   everything that has the default priority.
+
+   Not at the bottom, though. Something on the console runs at 750 and
+   takes about half of any CPU that only lower threads are using, so a job
+   at 751 or more runs at half speed. 749 is just above it. Whatever that
+   is, connections to the console stall when it gets no CPU at all, so a
+   script also pauses now and then to give it a turn: see YIELD_MS in
+   script.c. */
+#define JOB_PRIORITY 749
+
+/* Moves the calling thread to JOB_PRIORITY and returns the priority it
+   had, or -1 if nothing was changed. */
+static int job_priority_lower(void) {
+#ifdef __PROSPERO__
+  struct sched_param sp;
+  int policy, was;
+
+  if (pthread_getschedparam(pthread_self(), &policy, &sp)) return -1;
+  was = sp.sched_priority;
+  sp.sched_priority = JOB_PRIORITY;
+  if (sp.sched_priority <= was) return -1;
+  if (pthread_setschedparam(pthread_self(), policy, &sp)) {
+    logmsg("script: could not lower the thread priority: %s", strerror(errno));
+    return -1;
+  }
+  return was;
+#else
+  return -1;
+#endif
+}
+
+static void job_priority_restore(int was) {
+#ifdef __PROSPERO__
+  struct sched_param sp;
+  int policy;
+
+  if (was < 0 || pthread_getschedparam(pthread_self(), &policy, &sp)) return;
+  sp.sched_priority = was;
+  pthread_setschedparam(pthread_self(), policy, &sp);
+#else
+  (void)was;
+#endif
+}
+
 struct script_job {
   int cfd;
   int *narrowed; /* the connection's thread is confined to the fast CPUs */
@@ -534,7 +856,7 @@ static int handle_script(int cfd, uint32_t len, int *narrowed) {
   uint8_t flags = PS5D_RES_EXIT_KNOWN;
   int64_t started;
   char *src;
-  int rc;
+  int rc, priority;
 
   if (len < sizeof(head)) {
     if (discard(cfd, len)) return -1;
@@ -572,7 +894,9 @@ static int handle_script(int cfd, uint32_t len, int *narrowed) {
   logmsg("script: started, source=%u bytes, timeout=%u ms, memory=%u MiB%s",
          src_len, opts.timeout_ms, mem_mb,
          !g_fast_slots ? "" : sj.has_slot ? ", fast cpus" : ", any cpu");
+  priority = job_priority_lower();
   script_run(src, src_len, &opts, &out, &res);
+  job_priority_restore(priority);
   fast_slot_release(&sj);
   job_end();
   free(src);
@@ -1057,6 +1381,7 @@ int main(void) {
   }
 
   g_started = time(NULL);
+  g_loader_pid = getppid();
   printf("ps5d %s listening on port %d (loader port %d, upload root %s)\n",
          PS5D_VERSION, g_port, g_loader_port, g_root);
   fflush(stdout);

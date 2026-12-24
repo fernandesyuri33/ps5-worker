@@ -23,7 +23,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 2 | JavaScript jobs (QuickJS inside the daemon) | Done, validated on the console |
 | 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_status` | Done, validated against the console |
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
-| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **Next.** Not started; the probe for ELF job control passed |
+| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** ELF job control done; file download is next |
 | 6 | Real compute: native-speed jobs | Not started |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
@@ -46,7 +46,8 @@ Works:
 - **Processing files.** Upload data with `ps5_upload`, read it in a script,
   print the result.
 - **Native code.** An ELF built on the PC with ps5-payload-sdk runs at full
-  speed, with the ELF limits listed under "Decisions taken".
+  speed as its own process. Its exit code comes back, and it is killed if
+  it runs past its timeout or its caller goes away.
 
 Does not work:
 - No network, `npm` packages, imports, Node.js APIs or timers in scripts.
@@ -62,10 +63,10 @@ the job:
 
 | Jobs at once | Work done, against one job alone | Slowest job |
 |---|---|---|
-| 1 | 1 (3.3 to 3.4 s for the loop) | |
-| 4 | 2.8 to 3.2 times | 0.68 to 0.78 of a job alone |
-| 8 | 4.5 to 4.7 times | 0.31 |
-| 16 | 6.5 to 6.6 times | 0.20 |
+| 1 | 1 (3.3 to 4.2 s for the loop) | |
+| 4 | 2.7 to 2.8 times | 0.65 to 0.68 of a job alone |
+| 8 | 4.5 to 4.8 times | 0.53 to 0.54 |
+| 16 | 7.2 to 7.4 times | 0.41 to 0.44 |
 
 The same loop took about 2.9 s under QuickJS on the PC (while the PC was
 busy with other work), so one JavaScript job on the PS5 is no faster than
@@ -80,7 +81,7 @@ The daemon does not survive a restart of the console (autostart is phase
 1. Switch the PS5 on, run the jailbreak, make sure the ELF loader listens
    on port 9021.
 2. `cd daemon && make deploy`, or `make console-test` to deploy and run the
-   25 console cases (under a minute; expect `all passed`).
+   31 console cases (about a minute; expect `all passed`).
 3. `.mcp.json` registers the MCP server for Claude Code sessions started in
    this repository (it asks for approval once). For another agent host,
    see "Registering the MCP server" below.
@@ -94,10 +95,17 @@ tests after that point report "lost the daemon": redeploy with
 
 1. **ELF jobs go through the loader that already runs on the console.**
    The daemon does not load ELFs itself; it connects to `127.0.0.1:9021`,
-   sends the ELF and relays the output. Consequences, all inherent to the
-   loader: no exit code, stdout and stderr arrive interleaved, and a job
-   that times out keeps running on the console (the daemon only stops
-   waiting for it). Phase 5 addresses the exit code and the runaway job.
+   sends the ELF and relays the output; stdout and stderr arrive
+   interleaved. The loader hands back no pid, so the daemon finds the job
+   itself: it is the one new child of the loader, which is also the
+   daemon's parent. With the pid the daemon watches the process for its
+   exit code and kills it on timeout or when the client goes away. To make
+   "the one new child" hold, the daemon starts ELF jobs one at a time (they
+   then run concurrently). An ELF that someone else sends to the loader in
+   that same moment makes two new children, and the daemon then takes
+   neither: that job gets no exit code and cannot be stopped, as before
+   0.4.0. Not covered: if the daemon's own ELF fails to start in that same
+   moment, the daemon would take the other one for its job.
 2. **Scripts run inside the daemon, not as a separate ELF.** The first
    design had a standalone interpreter ELF in `/data/`. Embedding QuickJS in
    the daemon instead gives what the loader path cannot: a real exit code,
@@ -132,7 +140,18 @@ tests after that point report "lost the daemon": redeploy with
    loader meant to keep payloads away from, so heavy jobs may disturb a
    game running at the same time (not tested). ELF jobs are started by the
    loader and stay on its five CPUs.
-9. **The daemon repairs its own listening socket, and a new daemon kills
+9. **Script jobs give way: priority 749, and a 1 ms sleep every 20 ms.**
+   Threads on the console are FIFO, all at the same priority, so a busy
+   job could keep the daemon's own threads waiting, and the daemon stopped
+   accepting connections for as long as a job ran. Lowering the jobs'
+   priority fixes that part. It is 749 and not the lowest because
+   something on the console runs at 750 and would take half of each job's
+   CPU; and since connections stall when that something gets no CPU at
+   all, jobs also sleep briefly. The measurements behind each number are
+   in `probes/RESULTS.md`. Cost: about 6% of a job's time. ELF jobs are
+   not covered: native code that keeps every one of the loader's CPUs busy
+   can still make the daemon slow to answer.
+10. **The daemon repairs its own listening socket, and a new daemon kills
    leftover ones.** On the console the listening socket was seen to stop
    working with the process still alive (cause unknown, see
    `probes/RESULTS.md`). The accept loop now detects that and listens
@@ -149,6 +168,8 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Probe 6: process list, signals and exit watch between payloads
 - [x] Probes 7 to 9: which CPUs a payload gets, how fast each is, and
       which affinity changes the console allows
+- [x] Probes 10 and 11: how threads are scheduled, and what a thread gets
+      at each priority
 - Results: `probes/RESULTS.md`
 
 ### Phase 1 — Job daemon (`daemon/`) — done, validated on the console
@@ -156,7 +177,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Wire protocol (`daemon/protocol.h`)
 - [x] exec / upload / status / shutdown, one thread per connection
 - [x] A new deploy replaces the running instance
-- [x] Native build (`make host`) and test suite (`make test`, 69 checks)
+- [x] Native build (`make host`) and test suite (`make test`, 77 checks)
 - [x] CLI client (`daemon/ps5ctl.py`)
 - [x] Validated on the PS5: status, exec, upload, path rejection, redeploy
 - [x] Recovers when the listening socket stops working; removes leftover
@@ -170,6 +191,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Tests on the PC against the native build
 - [x] Cross-compiles and links for the PS5
 - [x] CPU placement on the console: fast slots (decision 8)
+- [x] Jobs give way to the rest of the console (decision 9)
 
 ### Phase 3 — MCP server (`mcp-server/`) — done, validated against the console
 
@@ -193,28 +215,26 @@ Run on 2026-12-24 with daemon 0.3.0; figures in `probes/RESULTS.md`.
 - [x] Fixed what the console disagreed with:
   - Parallel jobs were capped at about 3 times one job, because the loader
     confines payloads to 5 CPUs (decision 8).
-  - A daemon could lose its listening socket and spin (decision 9).
+  - A daemon could lose its listening socket and spin (decision 10).
 
 The three risks listed before the run did not materialise: worker threads
 have enough stack (runaway recursion raises `RangeError`), QuickJS works
 on the console's libc, and the reported clock stays at 800 MHz under load
 (the CPUs differ in speed instead, see decision 8).
 
-### Phase 5 — Practical for daily use — next, not started
+### Phase 5 — Practical for daily use — in progress
 
 In suggested order:
 
 1. **Get files back: `ps5_download`.** Results larger than 8 MiB, or binary
    ones, currently have no way home. Small: one more message type in the
    daemon, one more tool. Needs no new knowledge of the console.
-2. **Control ELF jobs: kill on timeout, report the exit code.** Today a
-   runaway ELF job can only be stopped by restarting the console. Needs
-   the job's pid. An ELF job is a new child of the loader, and the loader
-   is also the daemon's parent, so the job can be found in the process
-   list, watched with kqueue `EVFILT_PROC` for its exit status, and killed
-   on timeout. Probe 6 confirmed all three on the console, so this can be
-   built. Open point: telling the daemon's own job apart from an ELF that
-   someone else sent to the loader at the same moment.
+2. **Control ELF jobs: kill on timeout, report the exit code.** Done in
+   daemon 0.4.0 and validated on the console (decision 1): exit codes,
+   128 + signal for a job ended by a signal, kill on timeout and when the
+   client disconnects. Left open: being sure that a new child of the
+   loader is the daemon's own job when someone else uses the loader at the
+   same moment.
 3. **Start the daemon automatically.** Today it is sent by hand after each
    jailbreak. Depends on what the jailbreak offers for autoload; to be
    looked at with the console on.
@@ -222,12 +242,15 @@ In suggested order:
    ends, so a long job looks dead until it finishes.
 5. **More script API**, only if agents ask for it: directory listing,
    timers.
-6. **Answer `status` when all 16 connections are taken.** With 16 jobs
+6. **Give ELF jobs the same manners as scripts** (decision 9): lower the
+   job process's priority from the daemon, if the console allows that for
+   another process.
+7. **Answer `status` when all 16 connections are taken.** With 16 jobs
    running, a status call is refused as busy, so an agent cannot look at
    the console exactly when it is working hardest.
-7. **Find out why the listening socket dies** (decision 9). The daemon
+8. **Find out why the listening socket dies** (decision 10). The daemon
    recovers, but the trigger is unknown.
-8. **Look into the slow CPUs.** CPUs 0 to 7 run at a quarter speed at the
+9. **Look into the slow CPUs and into what runs at priority 750.** CPUs 0 to 7 run at a quarter speed at the
    home screen, and CPUs 8, 10 and 12 are fast but cannot be asked for.
    Whether that changes while a game runs, and what the `sceKernel*Cpumode*`
    functions do, is unknown. Nothing here was tried: changing a system-wide
@@ -238,14 +261,14 @@ In suggested order:
 The goal is jobs that run at native speed, so that sending work to the
 console is faster than running it on the PC. Phase 4 showed what there is
 to gain: one QuickJS job on the console is about as fast as QuickJS on the
-PC, and 16 of them do about 6.5 times the work of one. Candidates, cheapest
+PC, and 16 of them do about 7 times the work of one. Candidates, cheapest
 first:
 
 - **C jobs.** The agent sends C source; the MCP server compiles it on the
   PC with the SDK already in `vendor/` and runs the ELF through the
-  existing exec path. No new runtime on the console. It leans on ELF job
-  control from phase 5, because agent-written native code will sometimes
-  hang, and it has no sandbox: the code runs with the daemon's privileges.
+  existing exec path. No new runtime on the console. ELF job control is in
+  place for the code that hangs. It has no sandbox: the code runs with the
+  daemon's privileges.
 - **A WebAssembly runtime in the daemon.** Keeps the sandbox, timeout and
   memory cap that scripts have today, and agents can target it from C or
   Rust. An interpreter-only runtime gains little over QuickJS; the gain

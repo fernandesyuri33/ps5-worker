@@ -22,6 +22,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,12 +36,23 @@
 
 #define MAX_REJECTED 8
 #define CANCEL_POLL_MS 250
+/* How often a running script lets go of its CPU, and for how long. On the
+   console threads are SCHED_FIFO, and a script runs at a priority just
+   above something the network path needs (see JOB_PRIORITY in main.c): on
+   a CPU that a script keeps busy, that would never run, and new
+   connections stalled until a job ended. A short sleep gives it a turn,
+   and lets two scripts that share a CPU take turns too. A 1 ms sleep takes
+   about 1.2 ms there (probe 11), so this costs a script about 6% of its
+   time. On the PC a yield is enough. */
+#define YIELD_MS 20
+#define PAUSE_US 1000
 
 struct job {
   struct outbuf *out;
   const struct script_opts *opts;
   int64_t deadline; /* -1 = none */
   int64_t next_cancel_poll;
+  int64_t next_yield;
   int timed_out;
   int cancelled;
 
@@ -69,6 +81,14 @@ static int on_interrupt(JSContext *ctx, void *opaque) {
   if (job->deadline >= 0 && now >= job->deadline) {
     job->timed_out = 1;
     return 1;
+  }
+  if (now >= job->next_yield) {
+    job->next_yield = now + YIELD_MS;
+#ifdef __PROSPERO__
+    usleep(PAUSE_US);
+#else
+    sched_yield();
+#endif
   }
   if (job->opts->cancelled && now >= job->next_cancel_poll) {
     job->next_cancel_poll = now + CANCEL_POLL_MS;

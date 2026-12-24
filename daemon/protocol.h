@@ -17,10 +17,12 @@
    Requests (PC -> PS5)
 
      PS5D_EXEC      [u32 timeout_ms][ELF bytes]
-                    Run the ELF through the console's ELF loader.
-                    timeout_ms == 0 means no limit. On timeout, or if the
-                    client closes (or half-closes) the connection, the
-                    daemon stops waiting but the job keeps running.
+                    Run the ELF through the console's ELF loader, as a
+                    process of its own. timeout_ms == 0 means no limit.
+                    The job is over when its process exits. On timeout, or
+                    if the client closes (or half-closes) the connection,
+                    the daemon kills the process. See PS5D_RESULT for the
+                    case where the daemon cannot tell which process it is.
                     Reply: PS5D_RESULT.
 
      PS5D_SCRIPT    [u32 timeout_ms][u32 mem_limit_mb][JavaScript source, UTF-8]
@@ -49,8 +51,13 @@
 
      PS5D_RESULT       [u8 flags][i32 exit_code][output bytes]
                        `exit_code` is meaningful only when PS5D_RES_EXIT_KNOWN
-                       is set. Jobs started through the ELF loader do not
-                       report one, so PS5D_EXEC results never set it.
+                       is set. A job that timed out and was stopped has
+                       exit code 124. For an ELF job the code is the
+                       process's own, or 128 plus the signal that ended it;
+                       it is known only when the daemon could tell which
+                       process the loader started for the job. If it could
+                       not, a job that times out is left running and
+                       PS5D_RES_STILL_RUNNING is set.
                        `output` is what the job printed (for ELF jobs,
                        stdout and stderr interleaved).
 
@@ -71,7 +78,7 @@
 
 #pragma once
 
-#define PS5D_VERSION "0.3.0"
+#define PS5D_VERSION "0.4.0"
 
 #define PS5D_PORT 9078
 #define PS5D_LOADER_PORT 9021
@@ -88,6 +95,7 @@
 #define PS5D_RES_EXIT_KNOWN 0x01 /* exit_code field is valid */
 #define PS5D_RES_TIMED_OUT 0x02  /* job exceeded timeout_ms; output is partial */
 #define PS5D_RES_TRUNCATED 0x04  /* output exceeded PS5D_MAX_OUTPUT */
+#define PS5D_RES_STILL_RUNNING 0x08 /* timed out and could not be stopped */
 
 #define PS5D_MAX_MSG (512u << 20)   /* largest accepted request */
 #define PS5D_MAX_OUTPUT (8u << 20)  /* job output kept per result */

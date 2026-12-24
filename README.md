@@ -28,8 +28,10 @@ has the phases, what works today, the design decisions and what comes next;
   and sees only `/data/` on the console.
 - Pure computation in parallel: up to 16 jobs at once, each with up to
   4 GiB of memory. On the console tested, 4 jobs at a time get full-speed
-  cores and 16 jobs together do about 6.5 times the work of one.
+  cores and 16 jobs together do about 7 times the work of one.
 - Processing files you upload to the console.
+- Native code: an ELF built with the payload SDK runs as its own process,
+  returns its exit code and is killed if it runs past its timeout.
 
 It is not a general-purpose computer: scripts have no network, no `npm`
 packages and no Node.js APIs, and QuickJS is an interpreter, so a single

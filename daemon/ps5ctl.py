@@ -22,7 +22,7 @@ import struct
 import sys
 
 EXEC, UPLOAD, STATUS, RESULT, STATUS_RESP, SHUTDOWN, SCRIPT, ERROR = 1, 2, 3, 4, 5, 6, 7, 0x7F
-RES_EXIT_KNOWN, RES_TIMED_OUT, RES_TRUNCATED = 1, 2, 4
+RES_EXIT_KNOWN, RES_TIMED_OUT, RES_TRUNCATED, RES_STILL_RUNNING = 1, 2, 4, 8
 
 
 def load_local_env():
@@ -80,7 +80,7 @@ def show(reply_type, body):
         sys.stdout.flush()
         notes = []
         if flags & RES_TIMED_OUT:
-            notes.append("timed out")
+            notes.append("timed out, job still running on the console" if flags & RES_STILL_RUNNING else "timed out")
         if flags & RES_TRUNCATED:
             notes.append("output truncated")
         notes.append(f"exit code {exit_code}" if flags & RES_EXIT_KNOWN else "exit code unknown")

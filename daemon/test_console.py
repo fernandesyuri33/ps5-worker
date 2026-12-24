@@ -25,7 +25,7 @@ import ps5ctl as c
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBES = os.path.join(HERE, "..", "probes")
 TEST_DIR = "/data/ps5-worker/test/"
-EXPECTED_VERSION = "0.3.0"
+EXPECTED_VERSION = "0.4.0"
 
 HOST = None
 PORT = None
@@ -61,7 +61,7 @@ def run_elf(name, timeout_ms=30000):
     if t != c.RESULT:
         raise RuntimeError("daemon error: " + b.decode(errors="replace"))
     flags, code, out = parse(b)
-    return flags, out.decode(errors="replace")
+    return flags, code, out.decode(errors="replace")
 
 
 def upload(path, data):
@@ -263,6 +263,26 @@ def main():
         total, slowest = report(work)
         return expect(total > 5, work)
 
+    @case("the daemon answers at once while jobs keep the fast CPUs busy")
+    def _():
+        # Before jobs ran at a lower priority, a status call could wait
+        # here for seconds, in some rounds only. So: several rounds.
+        worst = 0
+        for jobs in (4, 8, 8):
+            threads = [threading.Thread(target=js, args=(WORK,)) for _ in range(jobs)]
+            t_start = time.time()
+            [th.start() for th in threads]
+            while time.time() - t_start < 3.5:
+                t0 = time.time()
+                status()
+                worst = max(worst, time.time() - t0)
+                time.sleep(0.05)
+            [th.join() for th in threads]
+        info(f"slowest status call: {worst * 1000:.0f} ms")
+        # The stall this guards against lasted until the jobs ended (up to
+        # 4 s); a hiccup of a few hundred ms now and then is not it.
+        return expect(worst < 2.0, worst)
+
     @case("script: a job without a fast slot takes one when it is freed")
     def _():
         # Five jobs: four short ones take the slots, the long one starts on any CPU.
@@ -301,26 +321,93 @@ def main():
         after = status()["jobs_active"]
         return expect((before, after) == (1, 0), (before, after))
 
-    @case("exec: an ELF runs through the loader and its output comes back")
-    def _():
-        f, out = run_elf("p1_info.elf")
-        return expect("== p1_info ==" in out and "== done ==" in out, (f, out[-300:]))
+    KNOWN = c.RES_EXIT_KNOWN
+    HEARTBEAT = "/data/ps5-worker/test/hang.txt"
 
-    @case("exec: timeout returns the partial output")
+    def heartbeat_size():
+        f, code, out = js(f"try {{ print(ps5.readFileBytes('{HEARTBEAT}').length) }} catch (e) {{ print(0) }}")
+        return int(out)
+
+    def hang_job_is_dead():
+        """True if job_hang's heartbeat file has stopped growing."""
+        a = heartbeat_size()
+        time.sleep(1)
+        b = heartbeat_size()
+        info(f"heartbeat file: {a} bytes, a second later {b}")
+        return a > 0 and a == b
+
+    @case("exec: an ELF runs through the loader; output and exit code 0 come back")
     def _():
-        # p3 waits up to 15 s for a connection on port 9077.
+        f, code, out = run_elf("p1_info.elf")
+        return expect(f == KNOWN and code == 0 and "== p1_info ==" in out and "== done ==" in out,
+                      (f, code, out[-300:]))
+
+    @case("exec: a non-zero exit code is reported, with stdout and stderr")
+    def _():
+        f, code, out = run_elf("job_exit7.elf")
+        return expect(f == KNOWN and code == 7 and "job_exit7: stdout" in out and "job_exit7: stderr" in out,
+                      (f, code, out))
+
+    @case("exec: a job ended by a signal is reported as 128 + signal")
+    def _():
+        f, code, out = run_elf("job_sigterm.elf")
+        return expect(f == KNOWN and code == 143 and "still here" not in out, (f, code, out))
+
+    @case("exec: 4 ELF jobs at once each get their exit code")
+    def _():
+        results = [None] * 4
+
+        def job(i):
+            results[i] = run_elf("job_exit7.elf" if i % 2 else "p1_info.elf")
+
+        threads = [threading.Thread(target=job, args=(i,)) for i in range(4)]
+        [th.start() for th in threads]
+        [th.join() for th in threads]
+        ok = all(r and r[0] == KNOWN and r[1] == (7 if i % 2 else 0) for i, r in enumerate(results))
+        return expect(ok, [(r[0], r[1]) if r else None for r in results])
+
+    @case("exec: a job that times out is killed; the partial output comes back")
+    def _():
+        upload(HEARTBEAT, b"")
         t0 = time.time()
-        f, out = run_elf("p3_threads_net.elf", timeout_ms=2000)
+        f, code, out = run_elf("job_hang.elf", timeout_ms=1500)
         dt = time.time() - t0
-        try:  # let the probe finish now rather than in 15 s
-            socket.create_connection((HOST, 9077), timeout=3).close()
-        except OSError:
-            pass
-        return expect(f & c.RES_TIMED_OUT and "listening on port 9077" in out and dt < 5, (f, out, dt))
+        info(out.strip())
+        return expect(f == KNOWN | c.RES_TIMED_OUT and code == 124 and "job_hang: pid" in out and dt < 5
+                      and hang_job_is_dead(), (f, code, out, dt))
 
-    @case("exec: job-control probe (informational, see ROADMAP.md phase 5)")
+    @case("exec: closing the connection kills the job")
     def _():
-        f, out = run_elf("p6_jobctl.elf")
+        upload(HEARTBEAT, b"")
+        with open(os.path.join(PROBES, "job_hang.elf"), "rb") as fh:
+            elf = fh.read()
+        payload = struct.pack(">I", 0) + elf
+        sock = socket.create_connection((HOST, PORT), timeout=10)
+        sock.sendall(struct.pack(">IB", 1 + len(payload), c.EXEC) + payload)
+        time.sleep(1.5)
+        before = status()["jobs_active"]
+        grew = heartbeat_size() > 0
+        sock.close()
+        time.sleep(1)
+        after = status()["jobs_active"]
+        return expect(before == 1 and grew and after == 0 and hang_job_is_dead(), (before, grew, after))
+
+    @case("exec: a timed-out job no longer holds its port")
+    def _():
+        # p3 waits up to 15 s for a connection on port 9077. Once killed,
+        # nothing listens there.
+        f, code, out = run_elf("p3_threads_net.elf", timeout_ms=2000)
+        try:
+            socket.create_connection((HOST, 9077), timeout=3).close()
+            listening = True
+        except OSError:
+            listening = False
+        return expect(f == KNOWN | c.RES_TIMED_OUT and code == 124 and "listening on port 9077" in out
+                      and not listening, (f, code, out, listening))
+
+    @case("exec: process list after the jobs (informational)")
+    def _():
+        f, code, out = run_elf("p6_jobctl.elf")
         info(out)
         return expect("== done ==" in out, (f, out[-300:]))
 

@@ -7,7 +7,9 @@
 
 A stand-in for the console's ELF loader listens on a local port. It treats
 the bytes after the ELF magic as a command (see fake_loader), which lets the
-tests produce slow jobs and large outputs.
+tests produce slow jobs, large outputs and, with "proc:", real processes:
+like the console's loader, it starts them as its own children, which makes
+them siblings of the daemon.
 """
 
 import hashlib
@@ -37,6 +39,7 @@ os.mkdir(ROOT)
 
 failures = 0
 daemons = []
+jobs_started = []  # processes started by the stand-in loader
 
 
 def check(name, cond, detail=""):
@@ -57,6 +60,18 @@ def fake_loader():
         while chunk := conn.recv(1 << 16):
             data += chunk
         cmd = data[4:64]
+        if cmd.startswith(b"proc:"):
+            shell = data[9:].split(b"\0")[0].decode()
+            proc = subprocess.Popen(["sh", "-c", shell], stdin=subprocess.DEVNULL,
+                                    stdout=conn.fileno(), stderr=conn.fileno())
+            jobs_started.append(proc)
+            conn.close()
+            # Leave the exited process unreaped for a moment: that is when
+            # the daemon reads its exit status.
+            os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+            time.sleep(0.5)
+            proc.wait()
+            return
         try:
             if cmd.startswith(b"sleep:"):
                 conn.sendall(b"before sleep\n")
@@ -173,7 +188,8 @@ def test_exec():
     t, b = run_elf(MAGIC + b"sleep:5;", 700)
     f, code, out = parse(b)
     dt = time.time() - t0
-    check("exec times out", f == c.RES_TIMED_OUT and out == b"before sleep\n" and 0.6 < dt < 1.5, (f, out, dt))
+    check("exec times out; a job with no process to stop is reported as still running",
+          f == c.RES_TIMED_OUT | c.RES_STILL_RUNNING and out == b"before sleep\n" and 0.6 < dt < 1.5, (f, out, dt))
 
     t, b = run_elf(MAGIC + b"sleep:1;", 5000)
     f, code, out = parse(b)
@@ -208,6 +224,74 @@ def test_exec():
     dt = time.time() - t0
     ok = all(r[0] == c.RESULT and parse(r[1])[2] == b"before sleep\nafter sleep\n" for r in results)
     check("8 ELF jobs run concurrently", ok and dt < 2.5, dt)
+
+
+def run_proc(shell, timeout_ms=10000):
+    """Run a shell command as an ELF job's process; returns (flags, exit_code, output)."""
+    t, b = run_elf(MAGIC + b"proc:" + shell.encode() + b"\0", timeout_ms)
+    assert t == c.RESULT, (t, b)
+    return parse(b)
+
+
+def test_exec_job_control():
+    known = c.RES_EXIT_KNOWN
+
+    r = run_proc("echo hello; exit 0")
+    check("exec reports exit code 0", r == (known, 0, b"hello\n"), r)
+    r = run_proc("echo oops >&2; exit 7")
+    check("exec reports a non-zero exit code, and stderr", r == (known, 7, b"oops\n"), r)
+    r = run_proc("kill -TERM $$")
+    check("exec reports a job ended by a signal as 128 + signal", r == (known, 143, b""), r)
+
+    t0 = time.time()
+    r = run_proc("echo started; exec sleep 30", 700)
+    dt = time.time() - t0
+    proc = jobs_started[-1]
+    time.sleep(0.3)
+    check("exec kills a job that times out",
+          r == (known | c.RES_TIMED_OUT, 124, b"started\n") and dt < 2.5 and proc.poll() == -signal.SIGKILL,
+          (r, dt, proc.poll()))
+
+    t0 = time.time()
+    r = run_proc("echo early; exec >&- 2>&-; sleep 1; exit 5")
+    dt = time.time() - t0
+    check("exec waits for the process to exit, not for its output to end",
+          r == (known, 5, b"early\n") and 0.9 < dt < 3.5, (r, dt))
+
+    count = len(jobs_started)
+    conn = Conn()
+    conn.send(c.EXEC, struct.pack(">I", 0) + MAGIC + b"proc:exec sleep 30\0")
+    deadline = time.time() + 5
+    while (len(jobs_started) == count or status()["jobs_active"] != 1) and time.time() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.3)
+    proc = jobs_started[-1]
+    alive = proc.poll() is None
+    conn.close()
+    deadline = time.time() + 5
+    while proc.poll() is None and time.time() < deadline:
+        time.sleep(0.05)
+    time.sleep(0.3)
+    st = status()
+    check("exec kills the job when the client leaves",
+          alive and proc.poll() == -signal.SIGKILL and st["jobs_active"] == 0, (alive, proc.poll(), st))
+
+    results = [None] * 4
+
+    def job(i):
+        results[i] = run_proc(f"sleep 0.3; echo job {i}; exit {i + 10}")
+
+    threads = [threading.Thread(target=job, args=(i,)) for i in range(4)]
+    [th.start() for th in threads]
+    [th.join() for th in threads]
+    ok = all(r == (known, i + 10, b"job %d\n" % i) for i, r in enumerate(results))
+    check("4 ELF jobs at once each get their own exit code", ok, results)
+
+    with open(os.path.join(TMP, "daemon.log"), errors="replace") as f:
+        log = f.read()
+    check("the log says which jobs had a process and which had not",
+          "process not identified" in log and "timed out, job stopped" in log
+          and "client left, job stopped" in log and "timed out, job not stopped" in log, log[-600:])
 
 
 def test_framing():
@@ -514,6 +598,7 @@ def main():
     try:
         test_status()
         test_exec()
+        test_exec_job_control()
         test_framing()
         test_upload()
         test_script()

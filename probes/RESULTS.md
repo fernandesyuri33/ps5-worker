@@ -74,8 +74,8 @@ Run through the daemon.
   a job
 - kqueue `EVFILT_PROC` with `NOTE_EXIT` on a sibling: ✅, so the daemon
   could learn a job's exit status
-- **Conclusion: all three assumptions behind ELF job control hold
-  (ROADMAP.md, phase 5).**
+- **Conclusion: all three assumptions behind ELF job control hold.** The
+  daemon uses them since 0.4.0, see below.
 
 ## p7_cpu, p8_cpumap, p9_cpuset — Which CPUs a Payload Gets
 
@@ -187,6 +187,101 @@ Also settled:
   again on port 9078" in the same second) and a new daemon kills leftover
   instances that no longer answer.
 
+## p10_sched, p11_prio — How the Console Schedules Threads
+
+Run through the daemon, console at the home screen.
+
+- A payload thread is `SCHED_FIFO` at priority 700. The range is 256 to
+  767 and the larger number gives way.
+- Two busy threads of the same priority pinned to one CPU do not take turns
+  in any regular way: either can be kept off the CPU for 170 to 300 ms at
+  a time. If both call `sched_yield` every 5 ms, the longest wait is 7 ms.
+- A thread that sleeps 20 ms at a time, sharing a CPU with a busy thread:
+
+  | Busy thread's priority | The sleeper wakes |
+  |---|---|
+  | 700, same as the sleeper | 75 to 90 ms late on average, up to 200 ms |
+  | 699 | never, for as long as the busy thread runs |
+  | 701 | on time (1 ms at most) |
+
+- The priority can be changed with `pthread_setschedparam` (same policy,
+  other priority) or `rtprio_thread`. Leaving the FIFO class is refused:
+  `SCHED_OTHER`, `RTP_PRIO_NORMAL` and `RTP_PRIO_IDLE` give `EINVAL`.
+- A busy thread pinned to one of the loader's CPUs gets the whole CPU at
+  priorities 700 to 749 and about 55% of it from 751 on, on all five CPUs;
+  750 is in between. So something runs at 750 on each of them and takes
+  about half the CPU when only lower threads want it. What it is was not
+  found out.
+- `usleep(1000)` takes 1.1 to 1.5 ms.
+
+## Daemon 0.4.0 — ELF Job Control, and Jobs That Stalled the Daemon
+
+### ELF job control
+
+`make console-test` (31 cases) covers it:
+
+- The exit status that kqueue reports for a sibling is the usual `wait()`
+  status: an ELF returning 7 is reported as 7, one ending itself with
+  SIGTERM as 143: ✅
+- `kill(pid, SIGKILL)` on a job: ✅ A job that never exits is gone after
+  its timeout, and after its client disconnects; a killed job no longer
+  holds its listening port.
+- The loader reaps its children: no finished job stays in the process
+  list.
+- The loader starts the job as soon as the bytes stop coming; it does
+  **not** wait for the sending side to close. Found the hard way: with the
+  ELF sent before the daemon had noted the loader's children, four jobs
+  started at once got each other's exit codes. The daemon now takes the
+  whole ELF from the client first, then, one job at a time, lists the
+  loader's children, sends the ELF in one go and looks for the new child.
+
+### Script jobs could stall the daemon
+
+- Seen with 0.3.0 and reproduced on purpose: while script jobs were
+  running, a status call sometimes took as long as the jobs still had to
+  run, up to 4 s in the tests, and new jobs were not accepted meanwhile. It
+  happened in roughly one round of jobs in three to ten.
+- Cause, in two parts (probes 10 and 11). Job threads had the same
+  priority as the daemon's other threads, so the thread that accepts
+  connections could be left waiting behind a job. And with jobs moved to a
+  lower priority, the stall remained whenever jobs at 710 or 749 kept
+  every CPU busy, and went away with jobs at 767: something at priority
+  750 has to run for a connection to get through.
+- What was tried, sampling status calls every 50 ms while 4 to 15 jobs
+  ran, 20 rounds of jobs each:
+
+  | Script jobs run at | Stalls of a second or more |
+  |---|---|
+  | 700, as in daemon 0.3.0 | 2 in 8 rounds (1.4 s and 4 s) |
+  | 710, with or without yielding every 5 ms | 4 in 40 rounds (1.0 to 4 s) |
+  | 749, yielding every 5 ms | 10 in 60 rounds, with 8 to 15 jobs |
+  | 767, yielding every 5 ms | none in 60 rounds; but jobs run at half speed |
+  | 749, sleeping 1 ms every 50 ms | 1 in 60 rounds (1.0 s) |
+  | 749, sleeping 1 ms every 20 ms | 1 in 140 rounds (1.1 s) |
+
+- **Conclusion: script jobs run at priority 749 and sleep 1 ms every
+  20 ms.** Status calls still take 200 to 500 ms now and then; whether
+  that comes from the console or from the PC that measured it (which was
+  busy with other work) is not known.
+
+### Figures with 0.4.0
+
+| What | Result |
+|---|---|
+| 30-million-iteration `Math.sqrt` loop, one job | 3.6 to 4.2 s |
+| 4 jobs at once | 2.7 to 2.8 times the work of one job; slowest job 0.65 to 0.68 of a job alone |
+| 8 jobs at once | 4.5 to 4.8 times; slowest job 0.53 to 0.54 |
+| 16 jobs at once | 7.2 to 7.4 times; slowest job 0.41 to 0.44 |
+| Slowest status call while 4 to 8 jobs ran, per test run | 29 to 140 ms |
+| CPU temperature | 45 to 49 °C during the runs |
+
+Two things to keep in mind when comparing with the 0.3.0 table above. The
+single job was slower late in the session with every setting tried,
+including the 0.3.0 ones (3.6 to 4.0 s against 3.3 s earlier); why is not
+known. In absolute terms 16 jobs do about as much as before (roughly
+10,900 units in 4 s against 11,500), and the pauses spread it far more
+evenly: the slowest of 16 jobs did 0.20 of a job alone before.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to
@@ -197,4 +292,9 @@ know:
 4. Allocate at least 4 GiB out of an 8 GiB budget
 5. Use all 16 CPUs, of which 8 run at a quarter speed, and choose only
    between the loader's five CPUs and "anywhere"
-6. See, signal and watch the other payload processes
+6. See, signal, kill and watch the other payload processes
+7. Lower or raise a thread's priority within the FIFO class it starts in
+
+What a payload has to do itself: give way. Threads are FIFO, so a busy
+thread that never sleeps keeps equal and lower threads off its CPU for as
+long as it runs.

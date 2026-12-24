@@ -130,7 +130,11 @@ test("ps5_run sends an ELF to the loader", async () => {
   writeFileSync(elf, Buffer.concat([Buffer.from("\x7fELF", "latin1"), Buffer.alloc(100000, 7)]));
   const res = await call("ps5_run", { elf_path: elf });
   assert.equal(res.isError, false);
-  assert.equal(res.text, "exit code: unknown (ELF jobs do not report one)\n--- output ---\nloader got 100004 bytes\n");
+  // The stand-in loader starts no process, so there is no exit code to report.
+  assert.equal(
+    res.text,
+    "exit code: unknown (the daemon could not tell which process the job was)\n--- output ---\nloader got 100004 bytes\n",
+  );
 });
 
 test("ps5_run rejects a file that is not an ELF", async () => {

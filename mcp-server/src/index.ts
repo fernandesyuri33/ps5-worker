@@ -60,8 +60,18 @@ async function guarded(body: () => Promise<ToolResult>): Promise<ToolResult> {
 
 function formatJob(result: JobResult, timeoutS: number): string {
   const lines: string[] = [];
-  lines.push(result.exitCode === null ? "exit code: unknown (ELF jobs do not report one)" : `exit code: ${result.exitCode}`);
-  if (result.timedOut) lines.push(`timed out after ${timeoutS} s; the output below is partial`);
+  lines.push(
+    result.exitCode === null
+      ? "exit code: unknown (the daemon could not tell which process the job was)"
+      : `exit code: ${result.exitCode}`,
+  );
+  if (result.timedOut) {
+    lines.push(
+      result.stillRunning
+        ? `timed out after ${timeoutS} s and could not be stopped: the job may still be running on the console; the output below is partial`
+        : `timed out after ${timeoutS} s; the output below is partial`,
+    );
+  }
   if (result.truncated) lines.push("output was cut at the daemon's 8 MiB limit");
   const output = result.output.toString("utf8");
   lines.push(output.length ? "--- output ---" : "(no output)");
@@ -71,7 +81,7 @@ function formatJob(result: JobResult, timeoutS: number): string {
 const gib = (bytes: number | null) => (bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(2)} GiB`);
 const orUnknown = (v: number | null, unit: string) => (v === null ? "unknown" : `${v}${unit}`);
 
-const server = new McpServer({ name: "ps5-worker", version: "0.3.0" });
+const server = new McpServer({ name: "ps5-worker", version: "0.4.0" });
 
 server.registerTool(
   "ps5_run",
@@ -96,8 +106,9 @@ server.registerTool(
       "the output), 124 = timed out.",
       "",
       "`elf_path`: path on this PC of an ELF built with ps5-payload-sdk. It runs as its own process",
-      "on the console. ELF jobs report no exit code, and one that times out keeps running on the",
-      "console; prefer `script` unless native code is needed.",
+      "on the console, at native speed and with no sandbox. Its exit code is the program's own, or",
+      "128 + N if signal N ended it, or 124 if it timed out; a job that times out is killed. Prefer",
+      "`script` unless native code is needed.",
     ].join("\n"),
     inputSchema: {
       script: z.string().optional().describe("JavaScript source to run"),

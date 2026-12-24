@@ -25,6 +25,7 @@ export const MSG = {
 const RES_EXIT_KNOWN = 0x01;
 const RES_TIMED_OUT = 0x02;
 const RES_TRUNCATED = 0x04;
+const RES_STILL_RUNNING = 0x08;
 
 const CONNECT_TIMEOUT_MS = 5_000;
 /** How long a request may take beyond the job's own timeout. */
@@ -37,9 +38,11 @@ export interface Endpoint {
 }
 
 export interface JobResult {
-  /** Null when the job did not report one (ELF jobs never do). */
+  /** Null when unknown: an ELF job whose process the daemon could not identify. */
   exitCode: number | null;
   timedOut: boolean;
+  /** Timed out and could not be stopped: it may still be running on the console. */
+  stillRunning: boolean;
   truncated: boolean;
   output: Buffer;
 }
@@ -172,6 +175,7 @@ function parseResult(body: Buffer): JobResult {
   return {
     exitCode: flags & RES_EXIT_KNOWN ? body.readInt32BE(1) : null,
     timedOut: (flags & RES_TIMED_OUT) !== 0,
+    stillRunning: (flags & RES_STILL_RUNNING) !== 0,
     truncated: (flags & RES_TRUNCATED) !== 0,
     output: body.subarray(5),
   };
