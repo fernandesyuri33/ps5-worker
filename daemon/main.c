@@ -543,14 +543,59 @@ static pid_t find_job(int lfd, const pid_t *before, int nbefore) {
   }
 }
 
-/* Returns 0 to keep the connection, -1 to drop it. */
-static int handle_exec(int cfd, uint32_t len, int stream) {
+/* Where the daemon leaves a job's argument block: see PS5D_EXEC_FILE in
+   protocol.h. `port` is the local port of the connection to the loader. */
+static void job_args_path(char *path, size_t cap, int port) {
+  snprintf(path, cap, "%s" PS5D_JOB_DIR "/%d.args", g_root, port);
+}
+
+static int local_port(int fd) {
+  struct sockaddr_in a;
+  socklen_t alen = sizeof(a);
+
+  memset(&a, 0, sizeof(a));
+  if (getsockname(fd, (struct sockaddr *)&a, &alen) || a.sin_family != AF_INET) return 0;
+  return ntohs(a.sin_port);
+}
+
+/* Returns 0 if the file is in place, else -1 with errno set. */
+static int job_args_write(const char *path, const uint8_t *args, uint32_t args_len) {
+  uint32_t off = 0;
+  int fd, e;
+
+  if (ps5d_make_parents(path)) return -1;
+  fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  if (fd < 0) return -1;
+  while (off < args_len) {
+    ssize_t w = write(fd, args + off, args_len - off);
+
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) {
+      e = w ? errno : EIO;
+      close(fd);
+      unlink(path);
+      errno = e;
+      return -1;
+    }
+    off += (uint32_t)w;
+  }
+  if (close(fd)) {
+    e = errno;
+    unlink(path);
+    errno = e;
+    return -1;
+  }
+  return 0;
+}
+
+/* Runs an ELF that is in memory and replies to the client. Takes over
+   `elf` and `args` (which may be NULL). Returns 0 to keep the connection,
+   -1 to drop it. */
+static int run_elf(int cfd, uint8_t *elf, uint32_t elf_len, uint32_t timeout_ms, int stream,
+                   uint8_t *args, uint32_t args_len) {
   uint8_t buf[IO_CHUNK];
-  uint8_t tmo[4];
-  uint32_t timeout_ms, left, elf_len;
-  size_t n;
-  int lfd;
-  uint8_t *elf;
+  char args_path[PS5D_MAX_PATH + 64];
+  int lfd, lport;
   struct outbuf out = {0};
   struct job_proc jp = {.kq = -1};
   pid_t before[MAX_CHILDREN];
@@ -563,37 +608,6 @@ static int handle_exec(int cfd, uint32_t len, int stream) {
   int lower_step = 0; /* 0: not yet lowered, 1: lowered, 2: checked */
   const char *how;
 
-  if (len < 4 + 4) {
-    if (discard(cfd, len)) return -1;
-    return send_error(cfd, "exec: payload too short");
-  }
-  if (read_full(cfd, tmo, 4)) return -1;
-  timeout_ms = get_be32(tmo);
-  elf_len = left = len - 4;
-
-  n = left < sizeof(buf) ? left : sizeof(buf);
-  if (read_full(cfd, buf, n)) return -1;
-  left -= n;
-  if (memcmp(buf, "\x7f" "ELF", 4)) {
-    if (discard(cfd, left)) return -1;
-    return send_error(cfd, "exec: payload is not an ELF");
-  }
-
-  /* Take the whole ELF from the client first. The console's loader starts
-     the job as soon as the bytes stop coming, without waiting for the end
-     of the stream, so it has to get the ELF in one go, and only after we
-     have noted who its children are. */
-  elf = malloc(elf_len);
-  if (!elf) {
-    if (discard(cfd, left)) return -1;
-    return send_error(cfd, "exec: no memory for an ELF of %u bytes", elf_len);
-  }
-  memcpy(elf, buf, n);
-  if (left && read_full(cfd, elf + n, left)) {
-    free(elf);
-    return -1;
-  }
-
   pthread_mutex_lock(&g_spawn_lock);
   nbefore = list_children(g_loader_pid, before, MAX_CHILDREN);
   lfd = connect_local(g_loader_port);
@@ -601,14 +615,33 @@ static int handle_exec(int cfd, uint32_t len, int stream) {
     int e = errno;
     pthread_mutex_unlock(&g_spawn_lock);
     free(elf);
+    free(args);
     return send_error(cfd, "exec: cannot reach the ELF loader on 127.0.0.1:%d: %s",
                       g_loader_port, strerror(e));
   }
+  /* The argument file has to be there before the loader has the ELF. A
+     file left behind by an earlier job on the same port goes away, so
+     that a job without arguments finds none. */
+  lport = local_port(lfd);
+  job_args_path(args_path, sizeof(args_path), lport);
+  if (!args_len) {
+    if (lport) unlink(args_path);
+  } else if (!lport || job_args_write(args_path, args, args_len)) {
+    int e = lport ? errno : 0;
+    pthread_mutex_unlock(&g_spawn_lock);
+    close(lfd);
+    free(elf);
+    free(args);
+    if (!lport) return send_error(cfd, "exec: cannot tell the port of the connection to the ELF loader");
+    return send_error(cfd, "exec: cannot write the job's arguments to %s: %s", args_path, strerror(e));
+  }
+  free(args);
   if (write_full(lfd, elf, elf_len)) {
     int e = errno;
     pthread_mutex_unlock(&g_spawn_lock);
     close(lfd);
     free(elf);
+    if (args_len) unlink(args_path);
     return send_error(cfd, "exec: the ELF loader stopped reading: %s", strerror(e));
   }
   free(elf);
@@ -621,11 +654,11 @@ static int handle_exec(int cfd, uint32_t len, int stream) {
   if (jp.pid) job_watch(&jp);
 
   if (jp.pid)
-    logmsg("exec: started, elf=%u bytes, timeout=%u ms, pid %d", elf_len,
-           timeout_ms, (int)jp.pid);
+    logmsg("exec: started, elf=%u bytes, args=%u bytes, timeout=%u ms, pid %d", elf_len,
+           args_len, timeout_ms, (int)jp.pid);
   else
-    logmsg("exec: started, elf=%u bytes, timeout=%u ms, process not identified",
-           elf_len, timeout_ms);
+    logmsg("exec: started, elf=%u bytes, args=%u bytes, timeout=%u ms, process not identified",
+           elf_len, args_len, timeout_ms);
 
   /* With the process known, the job ends when the process does. Without
      it, all there is to go by is the loader closing the output, and a job
@@ -728,6 +761,7 @@ static int handle_exec(int cfd, uint32_t len, int stream) {
   }
   close(lfd);
   if (jp.kq >= 0) close(jp.kq);
+  if (args_len) unlink(args_path);
   job_end();
 
   if (out.truncated) flags |= PS5D_RES_TRUNCATED;
@@ -765,6 +799,137 @@ static int handle_exec(int cfd, uint32_t len, int stream) {
     free(out.data);
     return rc;
   }
+}
+
+/* Returns 0 to keep the connection, -1 to drop it. */
+static int handle_exec(int cfd, uint32_t len, int stream) {
+  uint8_t buf[IO_CHUNK];
+  uint8_t tmo[4];
+  uint32_t timeout_ms, left, elf_len;
+  size_t n;
+  uint8_t *elf;
+
+  if (len < 4 + 4) {
+    if (discard(cfd, len)) return -1;
+    return send_error(cfd, "exec: payload too short");
+  }
+  if (read_full(cfd, tmo, 4)) return -1;
+  timeout_ms = get_be32(tmo);
+  elf_len = left = len - 4;
+
+  n = left < sizeof(buf) ? left : sizeof(buf);
+  if (read_full(cfd, buf, n)) return -1;
+  left -= n;
+  if (memcmp(buf, "\x7f" "ELF", 4)) {
+    if (discard(cfd, left)) return -1;
+    return send_error(cfd, "exec: payload is not an ELF");
+  }
+
+  /* Take the whole ELF from the client first. The console's loader starts
+     the job as soon as the bytes stop coming, without waiting for the end
+     of the stream, so it has to get the ELF in one go, and only after we
+     have noted who its children are. */
+  elf = malloc(elf_len);
+  if (!elf) {
+    if (discard(cfd, left)) return -1;
+    return send_error(cfd, "exec: no memory for an ELF of %u bytes", elf_len);
+  }
+  memcpy(elf, buf, n);
+  if (left && read_full(cfd, elf + n, left)) {
+    free(elf);
+    return -1;
+  }
+  return run_elf(cfd, elf, elf_len, timeout_ms, stream, NULL, 0);
+}
+
+/* PS5D_EXEC_FILE: the ELF is a file on the console, and the rest of the
+   payload is the job's argument block. */
+static int handle_exec_file(int cfd, uint32_t len, int stream) {
+  uint8_t head[6];
+  char path[PS5D_MAX_PATH];
+  struct stat st;
+  uint32_t timeout_ms, left, args_len, elf_len, got = 0;
+  unsigned plen;
+  uint8_t *args = NULL, *elf;
+  int fd;
+
+  if (len < sizeof(head)) {
+    if (discard(cfd, len)) return -1;
+    return send_error(cfd, "exec: payload too short");
+  }
+  if (read_full(cfd, head, sizeof(head))) return -1;
+  timeout_ms = get_be32(head);
+  plen = (head[4] << 8) | head[5];
+  left = len - sizeof(head);
+  if (plen == 0 || plen >= sizeof(path) || plen > left) {
+    if (discard(cfd, left)) return -1;
+    return send_error(cfd, "exec: bad path length %u", plen);
+  }
+  if (read_full(cfd, path, plen)) return -1;
+  path[plen] = '\0';
+  args_len = left - plen;
+  if (args_len > PS5D_MAX_JOB_ARGS) {
+    if (discard(cfd, args_len)) return -1;
+    return send_error(cfd, "exec: the argument block has %u bytes, more than the %u allowed",
+                      args_len, PS5D_MAX_JOB_ARGS);
+  }
+  if (args_len) {
+    args = malloc(args_len);
+    if (!args) {
+      if (discard(cfd, args_len)) return -1;
+      return send_error(cfd, "exec: no memory for the argument block");
+    }
+    if (read_full(cfd, args, args_len)) {
+      free(args);
+      return -1;
+    }
+  }
+
+  if (strlen(path) != plen || !ps5d_path_ok(path)) {
+    free(args);
+    return send_error(cfd, "exec: path must be a file inside %s", g_root);
+  }
+  /* Non-blocking for the reason given in handle_download. */
+  fd = open(path, O_RDONLY | O_NONBLOCK);
+  if (fd < 0) {
+    int e = errno;
+    free(args);
+    return send_error(cfd, "exec: cannot open %s: %s", path, strerror(e));
+  }
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+    close(fd);
+    free(args);
+    return send_error(cfd, "exec: %s is not a regular file", path);
+  }
+  if ((uint64_t)st.st_size > PS5D_MAX_MSG) {
+    close(fd);
+    free(args);
+    return send_error(cfd, "exec: %s has %llu bytes, more than the %u MiB an ELF job may have",
+                      path, (unsigned long long)st.st_size, PS5D_MAX_MSG >> 20);
+  }
+  elf_len = (uint32_t)st.st_size;
+  elf = malloc(elf_len ? elf_len : 1);
+  if (!elf) {
+    close(fd);
+    free(args);
+    return send_error(cfd, "exec: no memory for an ELF of %u bytes", elf_len);
+  }
+  while (got < elf_len) {
+    ssize_t n = read(fd, elf + got, elf_len - got);
+
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    got += (uint32_t)n;
+  }
+  close(fd);
+  if (got != elf_len || elf_len < 4 || memcmp(elf, "\x7f" "ELF", 4)) {
+    int short_read = got != elf_len;
+
+    free(elf);
+    free(args);
+    return send_error(cfd, short_read ? "exec: reading %s failed" : "exec: %s is not an ELF", path);
+  }
+  return run_elf(cfd, elf, elf_len, timeout_ms, stream, args, args_len);
 }
 
 /* ------------------------------------------------------- cpu placement */
@@ -1435,6 +1600,10 @@ static void *conn_main(void *arg) {
       case PS5D_EXEC:
       case PS5D_EXEC_STREAM:
         rc = handle_exec(fd, len, hdr[4] == PS5D_EXEC_STREAM);
+        break;
+      case PS5D_EXEC_FILE:
+      case PS5D_EXEC_FILE_STREAM:
+        rc = handle_exec_file(fd, len, hdr[4] == PS5D_EXEC_FILE_STREAM);
         break;
       case PS5D_SCRIPT:
       case PS5D_SCRIPT_STREAM:

@@ -21,9 +21,11 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 
 **Status: working, and not paused.** Everything described here is built
 and validated on a console (firmware 14.10). The current work is phase 7
-of the roadmap, Node.js on the console: Node 24 starts there and runs
-scripts, in a companion repository, and none of it is usable through
-this project yet. The section "Why this exists, and why it is paused"
+of the roadmap, Node.js on the console: Node 24 runs there from a
+binary stored on the console, each job with its own arguments, in a
+companion repository. It runs scripts, the TypeScript compiler and a
+small package's vitest tests (one test thread so far); no real project
+has run on it yet. The section "Why this exists, and why it is paused"
 below was written on 2026-12-24, hours before that work began; it is
 kept as written and says why Node.js is the thing that matters.
 [ROADMAP.md](ROADMAP.md) has the phases, what works today, the design
@@ -60,7 +62,9 @@ console's processor would start to pay off.
 - Processing files you upload to the console, and fetching the files that
   jobs write there.
 - Native code: an ELF built with the payload SDK runs as its own process,
-  returns its exit code and is killed if it runs past its timeout.
+  returns its exit code and is killed if it runs past its timeout. It can
+  be sent with the request, or stored on the console once and run from
+  there with arguments.
 
 It is not a general-purpose computer: scripts have no network, no `npm`
 packages and no Node.js APIs, and QuickJS is an interpreter, so a single
@@ -103,6 +107,7 @@ make deploy                 # optional: the MCP server does this when needed
 # 4. Talk to it
 ./ps5ctl.py status
 ./ps5ctl.py script -e 'print("hello from the console", 6 * 7)' --timeout 10
+./ps5ctl.py run /data/my/tool.elf --timeout 60 -- one "two words"   # an ELF stored on the console
 
 # 5. Build the MCP server
 cd ../mcp-server

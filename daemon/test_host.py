@@ -337,6 +337,127 @@ def test_exec():
     check("8 ELF jobs run concurrently", ok and dt < 2.5, dt)
 
 
+def run_file(path, timeout_ms=10000, block=b""):
+    return req(c.EXEC_FILE, c.exec_file_payload(path, timeout_ms, block))
+
+
+def test_exec_file():
+    known = c.RES_EXIT_KNOWN
+    jobs_dir = ROOT + "ps5-worker/jobs"
+
+    elf = MAGIC + os.urandom(200000)
+    upload(ROOT + "stored/plain.elf", elf)
+    t, b = run_file(ROOT + "stored/plain.elf")
+    want = b"got %d bytes sha=%s\n" % (len(elf), hashlib.sha256(elf).hexdigest().encode())
+    check("exec_file sends the stored ELF to the loader whole",
+          t == c.RESULT and parse(b)[0] == 0 and parse(b)[2] == want, (t, b[:80]))
+
+    # A job that does what a console job does: asks for the port at the
+    # other end of its standard output and prints the file of that name.
+    show = ("import os, socket\n"
+            "s = socket.socket(fileno=1)\n"
+            "port = s.getpeername()[1]\n"
+            "s.detach()\n"
+            "try:\n"
+            "    data = open('%s/%%d.args' %% port, 'rb').read()\n"
+            "except FileNotFoundError:\n"
+            "    data = b'no file\\n'\n"
+            "os.write(1, data)\n") % jobs_dir
+    aux = tempfile.mkdtemp(prefix="ps5d-test-job-")
+    with open(aux + "/show_args.py", "w") as f:
+        f.write(show)
+    shell = f"python3 {aux}/show_args.py; exit 3"
+    upload(ROOT + "stored/show.elf", MAGIC + b"proc:" + shell.encode() + b"\0")
+
+    block = "--flag\n/data/x y.js\nação\n".encode()
+    t, b = run_file(ROOT + "stored/show.elf", block=block)
+    check("a job finds its argument block by the port of its standard output",
+          t == c.RESULT and parse(b) == (known, 3, block), (t, b[:120]))
+    check("the argument file is removed when the job is over",
+          os.path.isdir(jobs_dir) and os.listdir(jobs_dir) == [], os.path.isdir(jobs_dir) and os.listdir(jobs_dir))
+
+    t, b = run_file(ROOT + "stored/show.elf")
+    check("a job without arguments has no file", t == c.RESULT and parse(b) == (known, 3, b"no file\n"), (t, b[:120]))
+
+    # A file left by an earlier job (a daemon that was killed, say) must not
+    # reach a later job without arguments. Ports cannot be chosen from
+    # here, so leave a stale file on every port the next job could get.
+    probe = socket.create_connection((HOST, LPORT))
+    near = probe.getsockname()[1]
+    probe.close()
+    stale = [f"{jobs_dir}/{port}.args" for port in range(max(1024, near - 300), min(65536, near + 300))]
+    for name in stale:
+        with open(name, "wb") as f:
+            f.write(b"stale\n")
+    t, b = run_proc(f"python3 {aux}/show_args.py"), None
+    check("a job sent as bytes gets no argument file either, not even a stale one",
+          t == (known, 0, b"no file\n"), t)
+    for name in stale:
+        if os.path.exists(name):
+            os.unlink(name)
+
+    big = os.urandom(1 << 20)
+    upload(ROOT + "stored/len.elf", MAGIC + b"proc:" + (
+        f"python3 -c \"import os,socket; s=socket.socket(fileno=1); p=s.getpeername()[1]; s.detach(); "
+        f"os.write(1, str(os.path.getsize('{jobs_dir}/%d.args' % p)).encode())\"").encode() + b"\0")
+    t, b = run_file(ROOT + "stored/len.elf", block=big)
+    check("an argument block of 1 MiB arrives whole", t == c.RESULT and parse(b)[2] == b"1048576", (t, b[:80]))
+    t, b = run_file(ROOT + "stored/len.elf", block=big + b"x")
+    check("a larger argument block is refused", t == c.ERROR and b"argument block" in b, (t, b))
+
+    frames = stream(c.EXEC_FILE_STREAM, c.exec_file_payload(ROOT + "stored/show.elf", 10000, b"one\ntwo\n"))
+    out, flags, code = joined(frames)
+    check("a streaming exec_file gives the same job", (out, flags, code) == (b"one\ntwo\n", known, 3), frames)
+
+    upload(ROOT + "stored/slow.elf", MAGIC + b"proc:echo started; exec sleep 30\0")
+    t0 = time.time()
+    frames = stream(c.EXEC_FILE_STREAM, c.exec_file_payload(ROOT + "stored/slow.elf", 800, b"a\n"))
+    out, flags, code = joined(frames)
+    dt = time.time() - t0
+    check("an exec_file job that times out is stopped, and its output came while it ran",
+          out == b"started\n" and flags == c.RES_TIMED_OUT | known and code == 124 and frames[0][1] == c.OUTPUT
+          and frames[0][0] < 0.7 and dt < 4, (frames, dt))
+    check("its argument file is removed too", os.listdir(jobs_dir) == [], os.listdir(jobs_dir))
+
+    upload(ROOT + "stored/not-elf", b"MZ" + b"\0" * 1000)
+    upload(ROOT + "stored/tiny", b"\x7fE")
+    os.mkdir(ROOT + "stored/dir")
+    cases = [
+        ("a file that is not an ELF", ROOT + "stored/not-elf", b"not an ELF"),
+        ("a file shorter than the ELF magic", ROOT + "stored/tiny", b"not an ELF"),
+        ("a missing file", ROOT + "stored/none.elf", b"cannot open"),
+        ("a directory", ROOT + "stored/dir", b"not a regular file"),
+        ("a path outside the root", "/etc/hostname", b"inside"),
+        ("a path with ..", ROOT + "stored/../stored/plain.elf", b"inside"),
+    ]
+    conn = Conn()
+    for name, path, want in cases:
+        t, b = conn.rr(c.EXEC_FILE, c.exec_file_payload(path, 1000, b"x\n"))
+        check("exec_file refuses " + name, t == c.ERROR and want in b, (t, b))
+    t, b = conn.rr(c.EXEC_FILE, struct.pack(">I", 0) + b"\0")
+    check("exec_file refuses a short payload", t == c.ERROR and b"too short" in b, (t, b))
+    t, b = conn.rr(c.EXEC_FILE, struct.pack(">IH", 0, 50) + b"/short")
+    check("exec_file refuses a path length beyond the payload", t == c.ERROR and b"path length" in b, (t, b))
+    t, b = conn.rr(c.EXEC_FILE, struct.pack(">IH", 0, 0))
+    check("exec_file refuses an empty path", t == c.ERROR and b"path length" in b, (t, b))
+    t, b = conn.rr(c.STATUS)
+    check("the connection is still usable after refused exec_file requests", t == c.STATUS_RESP, (t, b[:60]))
+    conn.close()
+    check("no argument file is left after the refused requests", os.listdir(jobs_dir) == [], os.listdir(jobs_dir))
+
+    results = [None] * 6
+
+    def job(i):
+        results[i] = run_file(ROOT + "stored/show.elf", block=b"job %d\n" % i)
+
+    threads = [threading.Thread(target=job, args=(i,)) for i in range(6)]
+    [th.start() for th in threads]
+    [th.join() for th in threads]
+    ok = all(r[0] == c.RESULT and parse(r[1]) == (known, 3, b"job %d\n" % i) for i, r in enumerate(results))
+    check("6 jobs at once each get their own arguments", ok, [r[1][:40] for r in results])
+    shutil.rmtree(aux)
+
+
 def run_proc(shell, timeout_ms=10000):
     """Run a shell command as an ELF job's process; returns (flags, exit_code, output)."""
     t, b = run_elf(MAGIC + b"proc:" + shell.encode() + b"\0", timeout_ms)
@@ -831,6 +952,7 @@ def main():
         test_status()
         test_exec()
         test_exec_job_control()
+        test_exec_file()
         test_framing()
         test_upload()
         test_download()

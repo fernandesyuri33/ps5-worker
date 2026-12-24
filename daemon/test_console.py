@@ -25,7 +25,7 @@ import ps5ctl as c
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBES = os.path.join(HERE, "..", "probes")
 TEST_DIR = "/data/ps5-worker/test/"
-EXPECTED_VERSION = "0.7.0"
+EXPECTED_VERSION = "0.8.0"
 
 HOST = None
 PORT = None
@@ -502,6 +502,44 @@ def main():
         f, code, out = run_elf("p6_jobctl.elf")
         info(out)
         return expect("== done ==" in out, (f, out[-300:]))
+    def run_file(path, block=b"", timeout_ms=30000):
+        t, b = req(c.EXEC_FILE, c.exec_file_payload(path, timeout_ms, block))
+        if t != c.RESULT:
+            raise RuntimeError("daemon error: " + b.decode(errors="replace"))
+        return parse(b)
+
+    @case("exec_file: an ELF stored on the console runs and finds its arguments")
+    def _():
+        with open(os.path.join(PROBES, "job_args.elf"), "rb") as fh:
+            t, b = upload(TEST_DIR + "job_args.elf", fh.read())
+        if t != c.RESULT:
+            return repr((t, b))
+        block = "--flag\n/data/a b.js\nação\n".encode()
+        f, code, out = run_file(TEST_DIR + "job_args.elf", block)
+        return expect((f, code, out) == (KNOWN, 0, block), (f, code, out))
+
+    @case("exec_file: a job without arguments finds no file")
+    def _():
+        f, code, out = run_file(TEST_DIR + "job_args.elf")
+        return expect((f, code, out) == (KNOWN, 0, b"job_args: no file\n"), (f, code, out))
+
+    @case("exec_file: 4 jobs at once each get their own arguments")
+    def _():
+        results = [None] * 4
+
+        def job(i):
+            results[i] = run_file(TEST_DIR + "job_args.elf", b"job %d\n" % i)
+
+        threads = [threading.Thread(target=job, args=(i,)) for i in range(4)]
+        [th.start() for th in threads]
+        [th.join() for th in threads]
+        ok = all(r == (KNOWN, 0, b"job %d\n" % i) for i, r in enumerate(results))
+        return expect(ok, results)
+
+    @case("exec_file: a missing ELF is an error")
+    def _():
+        t, b = req(c.EXEC_FILE, c.exec_file_payload(TEST_DIR + "none.elf", 1000, b"x\n"))
+        return expect(t == c.ERROR and b"cannot open" in b, (t, b))
 
     @case("script: deep recursion is a catchable RangeError")
     def _():

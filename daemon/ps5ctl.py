@@ -5,13 +5,17 @@
 
   ps5ctl.py status
   ps5ctl.py exec job.elf [--timeout SECONDS]
+  ps5ctl.py run /data/remote.elf [--timeout SECONDS] [--args-file FILE] [ARG ...]
   ps5ctl.py script job.js [--timeout SECONDS] [--memory MIB]
   ps5ctl.py script -e 'print(1 + 1)'
   ps5ctl.py upload local_file /data/remote_file
   ps5ctl.py download /data/remote_file [local_file]
   ps5ctl.py shutdown
 
-exec and script print the job's output as it is produced.
+exec, run and script print the job's output as it is produced. run starts
+an ELF that is already on the console and hands it the arguments, one per
+line, in a file the job can find (see PS5D_EXEC_FILE in protocol.h). Put
+"--" before arguments that start with a dash.
 
 The console's address comes from --host, else the PS5_HOST environment
 variable, else the .env file at the repository root (see .env.example).
@@ -26,6 +30,7 @@ import sys
 
 EXEC, UPLOAD, STATUS, RESULT, STATUS_RESP, SHUTDOWN, SCRIPT, DOWNLOAD, FILE, ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x7F
 OUTPUT, EXEC_STREAM, SCRIPT_STREAM = 0x0A, 0x0B, 0x0C
+EXEC_FILE, EXEC_FILE_STREAM = 0x0D, 0x0E
 RES_EXIT_KNOWN, RES_TIMED_OUT, RES_TRUNCATED, RES_STILL_RUNNING = 1, 2, 4, 8
 
 
@@ -84,6 +89,20 @@ def request_stream(host, port, msg_type, payload, on_output):
             on_output(body)
 
 
+def exec_file_payload(remote, timeout_ms, block=b""):
+    """The payload of EXEC_FILE and EXEC_FILE_STREAM."""
+    path = remote.encode()
+    return struct.pack(">IH", timeout_ms, len(path)) + path + block
+
+
+def args_block(args):
+    """One argument per line, as the jobs expect it."""
+    for a in args:
+        if "\n" in a:
+            raise SystemExit("ps5ctl: an argument cannot contain a line break")
+    return "".join(a + "\n" for a in args).encode()
+
+
 def write_output(data):
     sys.stdout.buffer.write(data)
     sys.stdout.flush()
@@ -126,6 +145,11 @@ def main():
     p_exec = sub.add_parser("exec")
     p_exec.add_argument("elf")
     p_exec.add_argument("--timeout", type=float, default=0, help="seconds, 0 = no limit")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("remote", help="path of the ELF on the console")
+    p_run.add_argument("--timeout", type=float, default=0, help="seconds, 0 = no limit")
+    p_run.add_argument("--args-file", help="file holding the argument block, sent as it is")
+    p_run.add_argument("args", nargs="*", help="arguments for the job")
     p_script = sub.add_parser("script")
     p_script.add_argument("file", nargs="?", help="JavaScript file, or - for stdin")
     p_script.add_argument("-e", "--eval", help="JavaScript source given inline")
@@ -150,6 +174,16 @@ def main():
             elf = f.read()
         payload = struct.pack(">I", int(args.timeout * 1000)) + elf
         reply = request_stream(args.host, args.port, EXEC_STREAM, payload, write_output)
+    elif args.cmd == "run":
+        if args.args_file is not None:
+            if args.args:
+                parser.error("give --args-file or arguments, not both")
+            with open(args.args_file, "rb") as f:
+                block = f.read()
+        else:
+            block = args_block(args.args)
+        payload = exec_file_payload(args.remote, int(args.timeout * 1000), block)
+        reply = request_stream(args.host, args.port, EXEC_FILE_STREAM, payload, write_output)
     elif args.cmd == "script":
         if args.eval is not None:
             source = args.eval.encode()

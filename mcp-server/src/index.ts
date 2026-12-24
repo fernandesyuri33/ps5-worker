@@ -34,9 +34,11 @@ import {
   download,
   getStatus,
   runElf,
+  runStoredElf,
   runScript,
   sendToLoader,
   startElf,
+  startStoredElf,
   startScript,
   upload,
 } from "./protocol.js";
@@ -168,7 +170,7 @@ function formatJob(result: JobResult, timeoutS: number): string {
 const gib = (bytes: number | null) => (bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(2)} GiB`);
 const orUnknown = (v: number | null, unit: string) => (v === null ? "unknown" : `${v}${unit}`);
 
-const server = new McpServer({ name: "ps5-worker", version: "0.7.0" });
+const server = new McpServer({ name: "ps5-worker", version: "0.8.0" });
 
 server.registerTool(
   "ps5_run",
@@ -176,7 +178,7 @@ server.registerTool(
     title: "Run a job on the PS5",
     description: [
       "Run a job on the PS5 (8 cores / 16 threads, x86-64) and return what it printed.",
-      "Give exactly one of `script` or `elf_path`.",
+      "Give exactly one of `script`, `elf_path` or `remote_elf`.",
       "",
       "`script`: JavaScript source, run by QuickJS (ES2023) inside the daemon. Each call gets a fresh,",
       "isolated runtime; nothing persists between calls except files. Available to the script:",
@@ -204,10 +206,23 @@ server.registerTool(
       "job has 5 CPUs. Long jobs that keep all of them busy do not take turns: one of them, and the",
       "scripts running on those CPUs, may wait until another ends. Short jobs get in ahead of long",
       "ones. Prefer `script` unless native code is needed.",
+      "",
+      "`remote_elf`: path inside /data/ of an ELF already stored on the console (put there with",
+      "ps5_upload). It runs like `elf_path`, without the program crossing the network on every",
+      "call, which matters for a large one. Only this form takes `args`. A program on the console",
+      "is started with no arguments, so the daemon writes them to a file, one per line, that only",
+      "that job finds: /data/ps5-worker/jobs/<port>.args, where <port> is the port of the other end",
+      "of the job's standard output (getpeername on descriptor 1). The file is gone when the job",
+      "ends, and a job started without `args` has no file. The program has to read it itself.",
     ].join("\n"),
     inputSchema: {
       script: z.string().optional().describe("JavaScript source to run"),
       elf_path: z.string().optional().describe("Path on this PC of a PS5 ELF payload to run"),
+      remote_elf: z.string().optional().describe("Path inside /data/ of an ELF stored on the PS5 to run"),
+      args: z
+        .array(z.string())
+        .optional()
+        .describe("Arguments for `remote_elf`, in order; none may be empty or contain a line break"),
       timeout_seconds: z
         .number()
         .positive()
@@ -227,10 +242,13 @@ server.registerTool(
         .describe("Return at once with a job number; follow the job with ps5_job"),
     },
   },
-  ({ script, elf_path, timeout_seconds, memory_mb, background }) =>
+  ({ script, elf_path, remote_elf, args, timeout_seconds, memory_mb, background }) =>
     guarded(async () => {
-      if ((script === undefined) === (elf_path === undefined)) {
-        return failure("Give exactly one of `script` or `elf_path`.");
+      if ([script, elf_path, remote_elf].filter((given) => given !== undefined).length !== 1) {
+        return failure("Give exactly one of `script`, `elf_path` or `remote_elf`.");
+      }
+      if (args !== undefined && remote_elf === undefined) {
+        return failure("`args` goes with `remote_elf` only.");
       }
       const timeoutS = timeout_seconds ?? DEFAULT_TIMEOUT_S;
       const timeoutMs = Math.round(timeoutS * 1000);
@@ -245,6 +263,18 @@ server.registerTool(
         }
         return withDaemon(async (ep) =>
           text(formatJob(await runScript(ep, script, timeoutMs, memory_mb ?? 0), timeoutS)),
+        );
+      }
+      if (remote_elf !== undefined) {
+        if (background) {
+          return withDaemon((ep) =>
+            startBackground("ELF", timeoutS, (onOutput) =>
+              startStoredElf(ep, remote_elf, args ?? [], timeoutMs, onOutput),
+            ),
+          );
+        }
+        return withDaemon(async (ep) =>
+          text(formatJob(await runStoredElf(ep, remote_elf, args ?? [], timeoutMs), timeoutS)),
         );
       }
       const elf = await readFile(elf_path!).catch((err: Error) => {

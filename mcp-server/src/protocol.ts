@@ -24,6 +24,8 @@ export const MSG = {
   OUTPUT: 0x0a,
   EXEC_STREAM: 0x0b,
   SCRIPT_STREAM: 0x0c,
+  EXEC_FILE: 0x0d,
+  EXEC_FILE_STREAM: 0x0e,
   ERROR: 0x7f,
 } as const;
 
@@ -219,6 +221,39 @@ export async function runElf(ep: Endpoint, elf: Buffer, timeoutMs: number): Prom
   return parseResult(expect(await request(ep, MSG.EXEC, payload, replyTimeout(timeoutMs)), MSG.RESULT));
 }
 
+/** Largest argument block the daemon accepts for one job. */
+const MAX_JOB_ARGS = 1 << 20;
+
+/**
+ * Payload of a job that runs an ELF already stored on the console. The
+ * arguments travel as a block of text, one per line; the daemon keeps it in a
+ * file that only that job finds (see PS5D_EXEC_FILE in daemon/protocol.h).
+ */
+function storedElfPayload(remotePath: string, args: string[], timeoutMs: number): Buffer[] {
+  const path = Buffer.from(remotePath, "utf8");
+  if (path.length === 0 || path.length > 0xffff) throw new DaemonError("remote path is empty or too long");
+  for (const arg of args) {
+    if (/[\r\n]/.test(arg)) throw new DaemonError("an argument cannot contain a line break");
+    if (arg === "") throw new DaemonError("an argument cannot be empty");
+  }
+  const block = Buffer.from(args.map((arg) => arg + "\n").join(""), "utf8");
+  if (block.length > MAX_JOB_ARGS) throw new DaemonError("the arguments add up to more than 1 MiB");
+  const pathLen = Buffer.alloc(2);
+  pathLen.writeUInt16BE(path.length, 0);
+  return [u32(timeoutMs), pathLen, path, block];
+}
+
+/** Run an ELF stored on the console, with arguments. timeoutMs 0 = no limit. */
+export async function runStoredElf(
+  ep: Endpoint,
+  remotePath: string,
+  args: string[],
+  timeoutMs: number,
+): Promise<JobResult> {
+  const payload = storedElfPayload(remotePath, args, timeoutMs);
+  return parseResult(expect(await request(ep, MSG.EXEC_FILE, payload, replyTimeout(timeoutMs)), MSG.RESULT));
+}
+
 /** Write a file on the console. Returns the daemon's confirmation line. */
 export async function upload(ep: Endpoint, remotePath: string, data: Buffer): Promise<string> {
   const path = Buffer.from(remotePath, "utf8");
@@ -351,6 +386,18 @@ export function startScript(
 /** Like runElf, with the output delivered while the job runs. */
 export function startElf(ep: Endpoint, elf: Buffer, timeoutMs: number, onOutput: (part: Buffer) => void): StreamingJob {
   return stream(ep, MSG.EXEC_STREAM, [u32(timeoutMs), elf], replyTimeout(timeoutMs), onOutput);
+}
+
+/** Like runStoredElf, with the output delivered while the job runs. */
+export function startStoredElf(
+  ep: Endpoint,
+  remotePath: string,
+  args: string[],
+  timeoutMs: number,
+  onOutput: (part: Buffer) => void,
+): StreamingJob {
+  const payload = storedElfPayload(remotePath, args, timeoutMs);
+  return stream(ep, MSG.EXEC_FILE_STREAM, payload, replyTimeout(timeoutMs), onOutput);
 }
 
 /**

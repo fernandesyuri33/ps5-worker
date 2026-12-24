@@ -51,6 +51,28 @@
                     only what had not been sent yet. A script's output
                     goes out about four times a second.
 
+     PS5D_EXEC_FILE, PS5D_EXEC_FILE_STREAM
+                    [u32 timeout_ms][u16 path_len][path][argument block]
+                    Run an ELF that is already on the console, the way
+                    PS5D_EXEC and PS5D_EXEC_STREAM run one that they are
+                    sent. `path` follows the rules of PS5D_UPLOAD and must
+                    name a regular file of at most PS5D_MAX_MSG bytes.
+                    The argument block is the rest of the payload, at most
+                    PS5D_MAX_JOB_ARGS bytes, and may be empty. The loader
+                    gives a job no arguments and no environment, so the
+                    daemon leaves the block in a file for the job:
+                    /data/ps5-worker/jobs/<port>.args, where <port> is the
+                    local port, in decimal, of the daemon's connection to
+                    the loader. That connection is the job's standard
+                    input, output and error, so a job finds its file by
+                    asking for the port at the other end of its descriptor
+                    1 (getpeername). The file is in place before the job
+                    starts and is removed when the job is over. A job
+                    without arguments has no file. The daemon does not
+                    look inside the block; by convention it is text, one
+                    argument per line.
+                    Reply: as for PS5D_EXEC and PS5D_EXEC_STREAM.
+
      PS5D_UPLOAD    [u16 path_len][path][file bytes]
                     Write a file. `path` must be absolute, inside /data/,
                     with no "." or ".." components. Missing parent
@@ -110,7 +132,7 @@
 
 #pragma once
 
-#define PS5D_VERSION "0.7.0"
+#define PS5D_VERSION "0.8.0"
 
 #define PS5D_PORT 9078
 #define PS5D_LOADER_PORT 9021
@@ -127,6 +149,8 @@
 #define PS5D_OUTPUT 0x0a
 #define PS5D_EXEC_STREAM 0x0b
 #define PS5D_SCRIPT_STREAM 0x0c
+#define PS5D_EXEC_FILE 0x0d
+#define PS5D_EXEC_FILE_STREAM 0x0e
 #define PS5D_ERROR 0x7f
 
 #define PS5D_RES_EXIT_KNOWN 0x01 /* exit_code field is valid */
@@ -141,6 +165,8 @@
 #define PS5D_SCRIPT_MEM_DEFAULT_MB 1024
 #define PS5D_SCRIPT_MEM_MAX_MB 4096
 #define PS5D_MAX_PATH 1024
+#define PS5D_MAX_JOB_ARGS (1u << 20) /* largest argument block of a job */
+#define PS5D_JOB_DIR "ps5-worker/jobs" /* argument files, below the upload root */
 #define PS5D_MAX_CONNS 16
 #define PS5D_STATUS_CONNS 4 /* more, for status and shutdown only */
 #define PS5D_IDLE_TIMEOUT_S 30

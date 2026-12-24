@@ -993,6 +993,113 @@ page-size fix compiled in, and the argument file no longer carries
 - Not measured: npm packages, long runs, memory growth, many workers,
   HTTPS under load, the inspector.
 
+## p25_stdio — What a Job's Standard Streams Are
+
+Run once through the daemon, to find a way to hand arguments to an ELF
+job (the loader starts a payload with none).
+
+- Descriptors 0, 1 and 2 of a job are one and the same TCP stream
+  socket: the loader's end of the connection the daemon opened to it.
+  This end is `127.0.0.1` port 9021; the other end is `127.0.0.1` and
+  the port the daemon's socket got (56241 in this run).
+- So the port a job reads with `getpeername(1)` names the job, and the
+  daemon knows it before the job exists.
+- Standard input cannot carry the arguments: the loader starts the
+  program when the bytes of the ELF stop coming, which means the daemon
+  has already closed its sending side.
+
+## Daemon 0.8.0 — Running a Stored ELF With Arguments
+
+Two new requests, `PS5D_EXEC_FILE` and its streaming twin, run an ELF
+that is already in `/data/` instead of one sent with the request, and
+take a block of arguments (text, one per line, up to 1 MiB). The daemon
+writes the block to `/data/ps5-worker/jobs/<port>.args`, `<port>` being
+its end of the loader connection, before it sends the ELF, and removes
+the file when the job ends. A job without arguments has no file.
+`probes/job_args.c` is a job that prints its file.
+
+Checked on the console, each once (`ps5ctl.py run`):
+
+- a stored 115 KB ELF with three arguments, one with a space and one
+  with accents, prints the three lines and exits 0, in 0.29 s;
+- the same without arguments, and the same ELF sent the old way, print
+  `job_args: no file`;
+- a path that does not exist is an error and the daemon goes on;
+- four jobs started at the same moment each saw their own arguments.
+
+The whole console suite (`make console-test`) was then run once against
+0.8.0: all 42 cases pass in 65 s, the four new ones among them, and the
+daemon is the same process afterwards with nothing left running. On the
+PC: 130 daemon tests and 33 MCP server tests pass.
+
+## Node.js 24.11.1 — Stored on the Console: Start Time, Workers, Files, TypeScript
+
+2026-12-24, with the daemon above. The Node launcher now looks for the
+per-job arguments file first and falls back to `/data/ps5-node/args`.
+Details, scripts and tables are in the port's repository
+(`tests/node/README.md` there); the numbers that matter here:
+
+- **A run from the stored binary takes 7 to 8 s end to end**, against
+  21 s when the 126 MB ELF crosses the network each time. Both tours
+  pass again (18 of 18, 12 of 12). About 6.3 s pass before Node's
+  `main` runs, whatever the script; the 115 KB job above takes 0.3 s,
+  so that time goes with the size of the ELF. Not split yet between the
+  daemon reading the file, the loopback copy and the loader.
+- **Worker threads: 11 with stock V8, and the 12th cannot start.** V8
+  reserves 512 MiB of address space for the code of each isolate. With
+  128 MiB per worker 16 of 16 started, with 64 MiB 24 of 24. The
+  process had about 200 MiB resident and the console 8 GiB free when
+  the 12th failed ("Failed to reserve virtual memory for CodeRange"),
+  so the limit is on what a process may reserve, which fits probe 20
+  (a 4 GiB reservation works, 16 GiB is refused). The port now gives
+  workers 128 MiB by default. The limit itself is not measured.
+- **Creating files in `/data` is slow; reading them is not.** Per call:
+  `mkdir` 12.3 ms, `open` that creates a file 4.1 ms, the first `write`
+  2.9 ms, `unlink` 5.0 ms; `stat` 0.03 ms and reading a small file
+  0.07 ms. A 32 MiB file is written at 146 MiB/s. A real `node_modules`
+  of 4,288 files (55 MiB), sent as one 16 MB archive and unpacked there
+  by a Node script, took 33.2 s (129 files a second; 0.28 s on the PC)
+  and arrived identical (same SHA-256 over paths and contents). Reading
+  all of it back took 0.73 s (0.27 s on the PC). From several threads
+  the rate about doubles and no more: 128, 252, 287 and 229 files a
+  second with 1, 4, 8 and 16 threads.
+- **The TypeScript 5.9.3 compiler runs**: it compiles a small file, the
+  output runs, and a type error is reported with exit code 2.
+  Type-checking that file took 2.9 s inside Node (about 1 s for the
+  whole command on the PC). TypeScript 7 cannot run: it is a native
+  program per platform, and the console starts no other program.
+- Seen once, not again in three more runs: a job started a few seconds
+  after one that had died with 11 workers alive aborted inside V8
+  ("Check failed: 12 == errno").
+- Not measured here: a project with dependencies, workers under load
+  (an ELF job runs on five CPUs). The test runner is the next section.
+
+## Node.js 24.11.1 — vitest on the Console, One Test Thread
+
+2026-12-24. A demo package (two TypeScript files, nine test files, 51
+tests) with vitest 4.1.0, vite 8.4.6 and rolldown 1.6.0, sent as one
+archive (821 files, unpacked in 6.7 s, tree hash equal to the PC's).
+The package, the preparation script and the commands are in the port's
+repository (`tests/vitest/` there).
+
+- The bundler's native part is a Linux file the console cannot load.
+  Its WebAssembly build loads instead: 0.3 s to load, 58 ms to transform
+  a small TypeScript file (PC: 0.19 s and 24 ms). The shared WebAssembly
+  memory it asks for (1 GiB, ceiling 4 GiB) is granted.
+- With one test thread reused for every file, all 51 tests pass. vitest
+  reports 2.45 s (PC, same settings: 0.9 s); the whole command takes
+  11.7 s, about 6.3 s of it before Node starts.
+- With two test threads the run fails, twice out of two: V8 cannot
+  reserve the code range of the new worker threads, and Node ends itself
+  (exit code 137). Lowering the WebAssembly memory's ceiling to 1 GiB
+  does not change that. The console answered before and after each run,
+  with the same temperatures and free memory.
+- Not explained: the reservations involved are far smaller than the
+  eleven of 512 MiB that fit in the section above, and sixteen worker
+  threads start in a Node that has not loaded the bundler. What the
+  console counts against a process is not measured.
+- Not measured: more than one test thread, a real project.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to
@@ -1018,6 +1125,11 @@ know:
 14. Run V8 with its JIT and WebAssembly, and Node.js 24 on top of it:
     files, timers, TCP, HTTP, worker threads, crypto, TLS, HTTPS to the
     internet and `Intl` (with a handful of small changes to V8)
+15. Tell which job it is: its standard output is the daemon's connection
+    to the loader, and the port of the other end names it. That is how a
+    job gets arguments
+16. Run the TypeScript 5.9 compiler under that Node, and a small
+    package's vitest tests with one test thread
 
 What a payload cannot do, as far as measured:
 1. Make symbolic links, hard links, named pipes or Unix sockets on a path
@@ -1030,6 +1142,12 @@ What a payload cannot do, as far as measured:
    average from the system
 5. Ask for memory at a suggested address of 2^40 or above: the call
    fails instead of falling back to another address
+6. Reserve address space as freely as on a PC: twelve V8 isolates at
+   512 MiB of code range each do not fit in one process, and next to a
+   large WebAssembly module far fewer do, for a reason not yet measured
+7. Create files quickly in `/data/`: a new file costs about 7 ms and a
+   new directory 12 ms, so a tree of many small files unpacks at some
+   130 to 290 files a second
 
 What a payload has to do itself: give way. Threads are FIFO, so a busy
 thread that never sleeps keeps equal and lower threads off its CPU for as

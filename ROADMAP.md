@@ -34,7 +34,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
 | 6 | Real compute: native-speed jobs | Not started |
-| 7 | Node.js on the console | Under way: Node 24 runs scripts on the console, with crypto, HTTPS and `Intl`; process start and a real test suite still open |
+| 7 | Node.js on the console | Under way: Node 24 runs on the console from a stored binary, each job with its own arguments, with crypto, HTTPS and `Intl`; the TypeScript 5.9 compiler runs, and vitest runs a small package with one test thread; more test threads and a real project still open |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
 console. Phases 5 and 6 are what turns a working pipeline into something
@@ -213,6 +213,19 @@ tests after that point report "lost the daemon": redeploy with
    Script output goes out about four times a second, from the same place
    that checks whether the client is still there.
 
+13. **A stored ELF gets its arguments from a file named after its
+    connection.** The loader starts a payload with no arguments, and the
+    job's standard input is useless for them: the loader starts the
+    program only when the daemon has finished sending. But a job's
+    standard output is the daemon's connection to the loader (probe 25),
+    so both sides know one number, the port of the daemon's end. The
+    daemon writes the arguments to `/data/ps5-worker/jobs/<port>.args`
+    before it sends the ELF and removes the file when the job ends; the
+    job reads the port with `getpeername(1)`. No change to the loader,
+    no shared state between jobs, and a job that ignores the file works
+    as before. The ELF itself is read from `/data/` (`PS5D_EXEC_FILE`),
+    so a large program crosses the network once and not on every run.
+
 ## Phases
 
 ### Phase 0 — Probes (`probes/`) — done
@@ -267,8 +280,9 @@ tests after that point report "lost the daemon": redeploy with
 
 - [x] TCP client for the wire protocol (`src/protocol.ts`)
 - [x] Tools: `ps5_run` (JS source or local ELF), `ps5_upload`, `ps5_status`,
-      since 0.5.0 `ps5_download`, since 0.7.0 `ps5_job` and background jobs
-- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 30 tests)
+      since 0.5.0 `ps5_download`, since 0.7.0 `ps5_job` and background jobs,
+      since 0.8.0 `ps5_run` with `remote_elf` and `args`
+- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 33 tests)
 - [x] Registration for Claude Code (`.mcp.json`)
 
 ### Phase 4 — Console validation — done
@@ -506,8 +520,23 @@ Cheapest step first; each one decides whether the next is worth doing.
      WebCrypto, `Intl` in pt-BR, TLS and HTTPS on loopback, and one
      HTTPS request to the internet. The page-size fix replaces the
      start-up flag that stood in for it.
-   - [ ] Arguments and environment per job through the daemon, instead
-     of one file on the console.
+   - [x] Arguments per job through the daemon, instead of one file on
+     the console (2026-12-24, daemon 0.8.0, decision 13). The Node
+     binary is stored on the console once and run from there: 7 to 8 s
+     a run instead of 21 s, of which 6.3 s pass before Node starts.
+     Environment variables and the working directory go as launcher
+     lines among the arguments.
+   - [x] A whole directory to the console: packed on the PC, sent as
+     one file, unpacked there by a Node script. A `node_modules` of
+     4,288 files arrived identical, in 33 s: `/data` creates about 130
+     files a second from one thread and under 300 from several, and
+     reads at PC speed.
+   - [x] More than 11 worker threads: stock V8 reserves 512 MiB of
+     address space per isolate and the 12th worker could not start. The
+     port gives workers 128 MiB; 16 start.
+   - [x] The TypeScript 5.9.3 compiler runs under it (one small file).
+     TypeScript 7, a native program, cannot run on the console.
+   - [ ] Where the 6.3 s before Node starts go.
    - [x] Node's default start-up (signal handlers, open-file limit),
      run once with the owner's ok: works. The limit is already at its
      maximum (13,952), so nothing is raised.
@@ -522,8 +551,16 @@ Cheapest step first; each one decides whether the next is worth doing.
      can is not checked.
    - [ ] The libuv tests held back (processes, signals, priority,
      affinity, limits): still not run.
-   - [ ] Package installation without links (see step 5), then a
-     pure-TypeScript package with its tests.
+   - [x] A pure-TypeScript package with its tests under vitest, in
+     worker threads: 51 of 51 pass with one test thread (2.45 s inside
+     vitest, 0.9 s on the PC). The bundler runs as WebAssembly.
+   - [ ] More than one test thread. Two fail to start next to the
+     bundler (V8 cannot reserve their code range), although sixteen
+     start without it. Needs a probe of what the console counts
+     against a process; an ELF job runs on five CPUs, so that is the
+     most there is to gain.
+   - [ ] Package installation without links (see step 5), and a
+     package of real size.
 
 Steps 1 to 4 were probes and step 5 a library; steps 6 and the first
 part of 7 took one day more. What is left of step 7 is the unknown part:

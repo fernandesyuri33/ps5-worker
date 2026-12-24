@@ -6,7 +6,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -28,13 +28,21 @@ mkdirSync(root);
 
 let loader, daemon, client;
 
-/** Stand-in for the console's ELF loader: reports how many bytes it was sent. */
+/**
+ * Stand-in for the console's ELF loader: reports how many bytes it was sent
+ * and, as a job on the console would find them, the arguments the daemon
+ * left for the job behind this connection.
+ */
 function startLoader() {
   return new Promise((resolve) => {
     const srv = net.createServer({ allowHalfOpen: true }, (conn) => {
       let n = 0;
       conn.on("data", (chunk) => (n += chunk.length));
-      conn.on("end", () => conn.end(`loader got ${n} bytes\n`));
+      conn.on("end", () => {
+        const argsFile = `${root}ps5-worker/jobs/${conn.remotePort}.args`;
+        const args = existsSync(argsFile) ? `args: ${JSON.stringify(readFileSync(argsFile, "utf8"))}\n` : "";
+        conn.end(`loader got ${n} bytes\n${args}`);
+      });
       conn.on("error", () => {});
     });
     srv.listen(LPORT, "127.0.0.1", () => resolve(srv));
@@ -153,8 +161,45 @@ test("ps5_run rejects a missing local file", async () => {
   assert.match(res.text, /cannot read .*nope\.elf/);
 });
 
-test("ps5_run needs exactly one of script and elf_path", async () => {
-  for (const args of [{}, { script: "1", elf_path: "/x" }]) {
+test("ps5_run runs an ELF stored on the console, with its arguments", async () => {
+  const stored = root + "bin/tool.elf";
+  const up = await call("ps5_upload", {
+    remote_path: stored,
+    local_path: path.join(tmp, "job.elf"),
+  });
+  assert.equal(up.isError, false);
+  const unknown = "exit code: unknown (the daemon could not tell which process the job was)\n--- output ---\n";
+
+  const res = await call("ps5_run", { remote_elf: stored, args: ["--flag", "/data/a b.js", "ação"] });
+  assert.equal(res.isError, false);
+  assert.equal(res.text, unknown + 'loader got 100004 bytes\nargs: "--flag\\n/data/a b.js\\nação\\n"\n');
+
+  // Without arguments the job has no file, and none is left from the job before.
+  const bare = await call("ps5_run", { remote_elf: stored });
+  assert.equal(bare.text, unknown + "loader got 100004 bytes\n");
+  assert.deepEqual(readdirSync(root + "ps5-worker/jobs"), []);
+});
+
+test("ps5_run refuses a stored ELF it cannot run", async () => {
+  await call("ps5_upload", { remote_path: root + "bin/notes.txt", content: "just text, long enough" });
+  const cases = [
+    [{ remote_elf: root + "bin/none.elf" }, /cannot open/],
+    [{ remote_elf: root + "bin/notes.txt" }, /not an ELF/],
+    [{ remote_elf: tmp + "/job.elf" }, /must be a file inside/],
+    [{ remote_elf: root + "bin/tool.elf", args: ["two\nlines"] }, /line break/],
+    [{ remote_elf: root + "bin/tool.elf", args: [""] }, /cannot be empty/],
+    [{ elf_path: path.join(tmp, "job.elf"), args: ["x"] }, /`args` goes with `remote_elf` only/],
+    [{ script: "1", args: ["x"] }, /`args` goes with `remote_elf` only/],
+  ];
+  for (const [args, message] of cases) {
+    const res = await call("ps5_run", args);
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.match(res.text, message);
+  }
+});
+
+test("ps5_run needs exactly one of script, elf_path and remote_elf", async () => {
+  for (const args of [{}, { script: "1", elf_path: "/x" }, { script: "1", remote_elf: "/x" }, { elf_path: "/x", remote_elf: "/y" }]) {
     const res = await call("ps5_run", args);
     assert.equal(res.isError, true);
     assert.match(res.text, /exactly one/);
@@ -306,6 +351,14 @@ test("an ELF job runs in the background too", async () => {
   assert.ok(id > 0, started.text);
   const end = await call("ps5_job", { job_id: id, wait_seconds: 30 });
   assert.match(end.text, /\(ELF\): finished after .*\nexit code: unknown[^\n]*\n--- output since the last call ---\nloader got 1000 bytes\n$/);
+});
+
+test("a stored ELF runs in the background with its arguments", async () => {
+  const started = await call("ps5_run", { remote_elf: root + "bin/tool.elf", args: ["x"], background: true });
+  const id = Number(started.text.match(/^job (\d+) started in the background \(ELF, /)?.[1]);
+  assert.ok(id > 0, started.text);
+  const end = await call("ps5_job", { job_id: id, wait_seconds: 10 });
+  assert.match(end.text, /loader got 100004 bytes\nargs: "x\\n"\n$/);
 });
 
 test("ps5_job reports an unknown job, and a background job the daemon refuses is reported at once", async () => {
