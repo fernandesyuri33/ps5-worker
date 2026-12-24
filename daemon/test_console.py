@@ -25,7 +25,7 @@ import ps5ctl as c
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBES = os.path.join(HERE, "..", "probes")
 TEST_DIR = "/data/ps5-worker/test/"
-EXPECTED_VERSION = "0.5.1"
+EXPECTED_VERSION = "0.6.0"
 
 HOST = None
 PORT = None
@@ -200,6 +200,14 @@ def main():
     def _():
         t, b = upload("/system/ps5-worker-test", b"x")
         return expect(t == c.ERROR and b"inside /data/" in b, (t, b))
+
+    @case("exec: a job's threads are moved to the job priority after half a second")
+    def _():
+        upload(TEST_DIR + "spin.txt", b"2 2")
+        flags, code, out = run_elf("job_spin.elf", 20000)
+        prios = [line.split("priority ")[1].split(",")[0] for line in out.splitlines() if "priority" in line]
+        info(f"priorities at the end: {', '.join(prios)}")
+        return expect(code == 0 and prios == ["749"] * 3, (flags, code, out))
 
     @case("status is answered while all 16 connections are taken")
     def _():

@@ -401,7 +401,42 @@ Tried from one payload on another, the probe's own `job_spin.elf`:
   to 0.5.0 behaviour. Any further attempt should change priority rarely
   (once or twice per job, well after the process has started and never
   near its exit), and only with the console's owner knowing that it may
-  crash again.
+  crash again. That attempt is daemon 0.6.0, below.
+
+## Daemon 0.6.0 — ELF Jobs Lowered Once
+
+What was taken from the crash: change a job's priority once, not in a
+loop; half a second after the process appears, not in its first moments
+and not when it is known to have exited; to 749 and never to 767. One read
+(`sched_getparam`) a second later tells whether it held, and only if it
+did not is the change made a second time. It was run on the console in
+steps, checking after each that the console still answered: one job; nine
+jobs one after another; `make console-test`; then the measurements below.
+A few dozen job processes had their priority changed, once each. In the
+daemon logs that were looked at, the change always held: no call failed
+and none had to be made a second time.
+
+Same session, same measurements, daemon 0.5.1 against 0.6.0 (status calls
+sampled every 50 ms while `job_spin` ran, 4 rounds of 4 s each):
+
+| Busy threads | 0.5.1, jobs stay at 700 | 0.6.0, jobs moved to 749 |
+|---|---|---|
+| 5: slowest status call | 83 ms | 42 ms (17 ms in a second run) |
+| 8: slowest status call | 888 ms; 3 rounds of 4 had a call over 150 ms | 17 ms; none |
+| 16: slowest status call | 1.8 s | 16 ms; a second run had one of 191 ms, 0.3 s into a job, before the change |
+| 5: work done per round | 127 to 130 thousand chunks | 123 to 124 thousand (4 to 5% less) |
+| 8: work done per round | 130 to 139 thousand | 125 to 128 thousand |
+| A 0.4 s ELF job sent while 5 busy threads run | 7.3 s: it waits for the busy job to end | 0.40 to 0.49 s |
+| The same with 8 busy threads | not measured in this session; 7.0 s before | 0.41 to 0.59 s |
+
+- A job that starts runs ahead of the jobs already lowered for its first
+  half second, which is why a short job no longer waits.
+- Not solved: jobs that all stay busy for long, with more threads between
+  them than the loader has CPUs, do not take turns. Whichever thread has a
+  CPU keeps it until it blocks or its job ends. Making them take turns is
+  what needed the priority changed in a loop.
+- `make console-test`: 36 cases passed, among them a job whose three
+  threads report priority 749 at the end.
 
 ## Daemon 0.5.1 — After the Restart
 

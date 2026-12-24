@@ -25,6 +25,8 @@
      PS5D_EXEC      [u32 timeout_ms][ELF bytes]
                     Run the ELF through the console's ELF loader, as a
                     process of its own. timeout_ms == 0 means no limit.
+                    Half a second after it starts, the daemon moves the
+                    process to the priority that script jobs run at.
                     The job is over when its process exits. On timeout, or
                     if the client closes (or half-closes) the connection,
                     the daemon kills the process. See PS5D_RESULT for the
@@ -94,7 +96,7 @@
 
 #pragma once
 
-#define PS5D_VERSION "0.5.1"
+#define PS5D_VERSION "0.6.0"
 
 #define PS5D_PORT 9078
 #define PS5D_LOADER_PORT 9021

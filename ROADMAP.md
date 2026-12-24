@@ -23,7 +23,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 2 | JavaScript jobs (QuickJS inside the daemon) | Done, validated on the console |
 | 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_download`, `ps5_status` | Done, validated against the console |
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
-| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** File download, ELF job control and automatic start done |
+| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** Only streaming output for long jobs is left |
 | 6 | Real compute: native-speed jobs | Not started |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
@@ -82,7 +82,7 @@ The daemon does not survive a restart of the console (autostart is phase
 1. Switch the PS5 on, run the jailbreak, make sure the ELF loader listens
    on port 9021.
 2. `cd daemon && make deploy`, or `make console-test` to deploy and run the
-   35 console cases (about a minute; expect `all passed`).
+   36 console cases (about a minute; expect `all passed`).
 3. `.mcp.json` registers the MCP server for Claude Code sessions started in
    this repository (it asks for approval once). For another agent host,
    see "Registering the MCP server" below.
@@ -151,7 +151,7 @@ tests after that point report "lost the daemon": redeploy with
    loader meant to keep payloads away from, so heavy jobs may disturb a
    game running at the same time (not tested). ELF jobs are started by the
    loader and stay on its five CPUs.
-9. **Script jobs give way: priority 749, and a 1 ms sleep every 20 ms.**
+9. **Jobs give way: priority 749, and for scripts a 1 ms sleep every 20 ms.**
    Threads on the console are FIFO, all at the same priority, so a busy
    job could keep the daemon's own threads waiting, and the daemon stopped
    accepting connections for as long as a job ran. Lowering the jobs'
@@ -159,10 +159,13 @@ tests after that point report "lost the daemon": redeploy with
    something on the console runs at 750 and would take half of each job's
    CPU; and since connections stall when that something gets no CPU at
    all, jobs also sleep briefly. The measurements behind each number are
-   in `probes/RESULTS.md`. Cost: about 6% of a job's time. ELF jobs are
-   not covered: native code that keeps 8 or more threads busy makes the
-   daemon slow to answer, by a second or more, and with 4 or more it holds
-   up every other ELF job (phase 5, item 6).
+   in `probes/RESULTS.md`. Cost: about 6% of a job's time. ELF jobs
+   cannot be made to sleep, but since 0.6.0 the daemon moves each job
+   process to 749 too, with one call that reaches all its threads, half a
+   second after it starts. Once, and never in a loop: a build that
+   changed a job's priority many times a second, to make jobs take turns,
+   crashed the console. The half second lets a short job finish ahead of
+   long ones. Cost: 4 to 5% of a busy job's work.
 10. **The daemon repairs its own listening socket, and a new daemon kills
    leftover ones.** On the console the listening socket was seen to stop
    working with the process still alive (cause unknown, see
@@ -208,7 +211,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Wire protocol (`daemon/protocol.h`)
 - [x] exec / upload / status / shutdown, one thread per connection
 - [x] A new deploy replaces the running instance
-- [x] Native build (`make host`) and test suite (`make test`, 92 checks)
+- [x] Native build (`make host`) and test suite (`make test`, 96 checks)
 - [x] CLI client (`daemon/ps5ctl.py`)
 - [x] Validated on the PS5: status, exec, upload, path rejection, redeploy
 - [x] Recovers when the listening socket stops working; removes leftover
@@ -279,16 +282,13 @@ In suggested order:
    ends, so a long job looks dead until it finishes.
 5. **More script API**, only if agents ask for it: directory listing,
    timers.
-6. **Give ELF jobs the same manners as scripts** (decision 9). Looked
-   into, not done. A busy ELF job delays the daemon as scripts used to,
-   and one with 4 or more busy threads holds up every other ELF job until
-   it ends. The daemon can lower all threads of a job process with one
-   call, and that fixed most of the delay; making jobs take turns needed
-   the priority changed many times a second, and the console crashed
-   while a build that did so was being measured. Details and
-   what a safer attempt would look like: `probes/RESULTS.md`, "Busy ELF
-   jobs". Until then: an ELF job should not keep more than 3 threads busy
-   for long.
+6. **Give ELF jobs the same manners as scripts** (decision 9). Done in
+   daemon 0.6.0, as far as one priority change per job goes: the daemon
+   stays quick to answer whatever a native job does, and a short job no
+   longer waits for a long one. Left open: long busy jobs taking turns
+   with each other. The first attempt at that crashed the console, and it
+   stays out until there is a way that does not change priorities in a
+   loop.
 7. **Answer `status` when all 16 connections are taken.** Done in daemon
    0.5.1 and validated on the console: beyond the 16 connections that run
    jobs, 4 more are accepted for status and shutdown only.

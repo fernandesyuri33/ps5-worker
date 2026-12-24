@@ -30,6 +30,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
@@ -40,6 +41,7 @@
 #include <sys/cpuset.h>
 #include <sys/event.h>
 #include <sys/proc.h>
+#include <sys/rtprio.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/user.h>
@@ -59,6 +61,7 @@ int sceKernelConfiguredFlexibleMemorySize(size_t *);
 #include "protocol.h"
 
 #define IO_CHUNK (64 * 1024)
+#define JOB_PRIORITY 749 /* of jobs on the console; see "cpu placement" */
 #define STATUS_CONN_IDLE_S 5 /* idle limit of a status-only connection */
 /* Room for QuickJS's own 1 MiB stack limit plus the handlers' buffers. */
 #define CONN_STACK_SIZE (4 * 1024 * 1024)
@@ -439,6 +442,52 @@ static void job_poll(struct job_proc *jp) {
 
 #endif
 
+/* An ELF job is a process of its own, and its threads start at the same
+   priority as everything else. Left there, a job with many busy threads
+   makes the daemon slow to answer (see "cpu placement" for why). So the
+   daemon moves the whole process to the priority that script jobs run at.
+
+   Once per job, after JOB_PROC_GRACE_MS. Not sooner: a change made in the
+   job's first moments does not last, and the delay lets a short job
+   finish ahead of a long one that is already running. And not again and
+   again: a build that changed a job's priority many times a second, to
+   make jobs take turns, crashed the console (probes/RESULTS.md, "Busy ELF
+   jobs"). After JOB_PROC_CHECK_MS the daemon looks whether the change
+   held and makes it a second time if not; that is all. On the PC the
+   same steps are taken with the nice value, so that the tests cover them. */
+#define JOB_PROC_GRACE_MS 500
+#define JOB_PROC_CHECK_MS 1500
+#define JOB_PROC_NICE 10 /* PC only */
+
+static int job_proc_lower(pid_t pid) {
+#ifdef __PROSPERO__
+  struct rtprio rtp = {.type = RTP_PRIO_FIFO, .prio = JOB_PRIORITY};
+
+  return rtprio(RTP_SET, pid, &rtp);
+#else
+  return setpriority(PRIO_PROCESS, (id_t)pid, JOB_PROC_NICE);
+#endif
+}
+
+/* Whether the job process has the lower priority: 1 yes, 0 no, -1 unknown.
+   On the console this reads the main thread, which is the one thread of
+   another process that can be asked about. */
+static int job_proc_is_lower(pid_t pid) {
+#ifdef __PROSPERO__
+  struct sched_param sp;
+
+  if (sched_getparam(pid, &sp)) return -1;
+  return sp.sched_priority == JOB_PRIORITY;
+#else
+  int nice;
+
+  errno = 0;
+  nice = getpriority(PRIO_PROCESS, (id_t)pid);
+  if (nice == -1 && errno) return -1;
+  return nice == JOB_PROC_NICE;
+#endif
+}
+
 /* ---------------------------------------------------------------- exec */
 
 #define SPAWN_WAIT_MS 2000 /* how long to look for the job's process */
@@ -503,6 +552,7 @@ static int handle_exec(int cfd, uint32_t len) {
   int64_t started, deadline, drain_until = -1;
   struct pollfd pf[3];
   int out_eof = 0, client_left = 0;
+  int lower_step = 0; /* 0: not yet lowered, 1: lowered, 2: checked */
   const char *how;
 
   if (len < 4 + 4) {
@@ -585,6 +635,30 @@ static int handle_exec(int cfd, uint32_t len) {
     int r;
 
     if (jp.pid) job_poll(&jp);
+    if (jp.pid && !jp.exited && lower_step < 2) {
+      /* See job_proc_lower: one change, one check, and never on a
+         process that is known to have exited. */
+      int64_t due = started + (lower_step ? JOB_PROC_CHECK_MS : JOB_PROC_GRACE_MS);
+
+      if (now < due) {
+        if (due - now < wait) wait = (int)(due - now);
+      } else if (lower_step == 0) {
+        if (job_proc_lower(jp.pid))
+          logmsg("exec: pid %d: lowering its priority failed: %s", (int)jp.pid, strerror(errno));
+        lower_step = 1;
+      } else {
+        int is = job_proc_is_lower(jp.pid);
+
+        if (is == 0) {
+          int failed = job_proc_lower(jp.pid);
+          logmsg("exec: pid %d: its priority had gone back, lowered again%s", (int)jp.pid,
+                 failed ? " (failed)" : "");
+        } else {
+          logmsg("exec: pid %d: priority lowered%s", (int)jp.pid, is < 0 ? " (could not be read back)" : "");
+        }
+        lower_step = 2;
+      }
+    }
     if (jp.pid && jp.exited) {
       if (drain_until < 0) drain_until = now + EXIT_DRAIN_MS;
       if (out_eof || now >= drain_until) break;
@@ -762,8 +836,6 @@ static void setup_cpus(void) {
    is, connections to the console stall when it gets no CPU at all, so a
    script also pauses now and then to give it a turn: see YIELD_MS in
    script.c. */
-#define JOB_PRIORITY 749
-
 /* Moves the calling thread to JOB_PRIORITY and returns the priority it
    had, or -1 if nothing was changed. */
 static int job_priority_lower(void) {

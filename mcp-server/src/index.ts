@@ -158,7 +158,7 @@ function formatJob(result: JobResult, timeoutS: number): string {
 const gib = (bytes: number | null) => (bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(2)} GiB`);
 const orUnknown = (v: number | null, unit: string) => (v === null ? "unknown" : `${v}${unit}`);
 
-const server = new McpServer({ name: "ps5-worker", version: "0.5.1" });
+const server = new McpServer({ name: "ps5-worker", version: "0.6.0" });
 
 server.registerTool(
   "ps5_run",
@@ -186,9 +186,10 @@ server.registerTool(
       "",
       "`elf_path`: path on this PC of an ELF built with ps5-payload-sdk. It runs as its own process",
       "on the console, at native speed and with no sandbox. Its exit code is the program's own, or",
-      "128 + N if signal N ended it, or 124 if it timed out; a job that times out is killed. Keep a",
-      "native job to 3 busy threads or fewer: with more, other ELF jobs wait until it ends and the",
-      "worker gets slow to answer. Prefer `script` unless native code is needed.",
+      "128 + N if signal N ended it, or 124 if it timed out; a job that times out is killed. A native",
+      "job has 5 CPUs. Long jobs that keep all of them busy do not take turns: one of them, and the",
+      "scripts running on those CPUs, may wait until another ends. Short jobs get in ahead of long",
+      "ones. Prefer `script` unless native code is needed.",
     ].join("\n"),
     inputSchema: {
       script: z.string().optional().describe("JavaScript source to run"),

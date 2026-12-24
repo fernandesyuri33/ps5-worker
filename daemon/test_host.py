@@ -292,6 +292,21 @@ def test_exec_job_control():
     ok = all(r == (known, i + 10, b"job %d\n" % i) for i, r in enumerate(results))
     check("4 ELF jobs at once each get their own exit code", ok, results)
 
+    # A job process is moved to a lower priority once, half a second after
+    # it starts (on the PC: its nice value goes to 10).
+    nice = "cut -d' ' -f19 /proc/$$/stat"
+    r = run_proc(nice)
+    check("a job process starts at the usual priority", r == (known, 0, b"0\n"), r)
+    r = run_proc(f"sleep 0.25; {nice}")
+    check("a job process still has it after a quarter second", r == (known, 0, b"0\n"), r)
+    r = run_proc(f"sleep 0.9; {nice}; sleep 1; {nice}")
+    check("a job process is lowered after half a second and stays so", r == (known, 0, b"10\n10\n"), r)
+    with open(os.path.join(TMP, "daemon.log"), errors="replace") as f:
+        log = f.read()
+    check("the priority change is made and logged once per job that lasts",
+          log.count("priority lowered") == 1 and "lowering its priority failed" not in log
+          and "gone back" not in log, [line for line in log.splitlines() if "priority" in line])
+
     with open(os.path.join(TMP, "daemon.log"), errors="replace") as f:
         log = f.read()
     check("the log says which jobs had a process and which had not",
