@@ -82,7 +82,7 @@ The daemon does not survive a restart of the console (autostart is phase
 1. Switch the PS5 on, run the jailbreak, make sure the ELF loader listens
    on port 9021.
 2. `cd daemon && make deploy`, or `make console-test` to deploy and run the
-   34 console cases (about a minute; expect `all passed`).
+   35 console cases (about a minute; expect `all passed`).
 3. `.mcp.json` registers the MCP server for Claude Code sessions started in
    this repository (it asks for approval once). For another agent host,
    see "Registering the MCP server" below.
@@ -160,8 +160,9 @@ tests after that point report "lost the daemon": redeploy with
    CPU; and since connections stall when that something gets no CPU at
    all, jobs also sleep briefly. The measurements behind each number are
    in `probes/RESULTS.md`. Cost: about 6% of a job's time. ELF jobs are
-   not covered: native code that keeps every one of the loader's CPUs busy
-   can still make the daemon slow to answer.
+   not covered: native code that keeps 8 or more threads busy makes the
+   daemon slow to answer, by a second or more, and with 4 or more it holds
+   up every other ELF job (phase 5, item 6).
 10. **The daemon repairs its own listening socket, and a new daemon kills
    leftover ones.** On the console the listening socket was seen to stop
    working with the process still alive (cause unknown, see
@@ -198,6 +199,8 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Probe 12: whether a payload can see another process's sockets (no)
 - [x] Probe 13: what starts the payloads that run from boot (nothing on
       the console)
+- [x] Probe 14: whether a payload can change another payload's priority
+      (yes, all threads at once)
 - Results: `probes/RESULTS.md`
 
 ### Phase 1 — Job daemon (`daemon/`) — done, validated on the console
@@ -205,7 +208,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Wire protocol (`daemon/protocol.h`)
 - [x] exec / upload / status / shutdown, one thread per connection
 - [x] A new deploy replaces the running instance
-- [x] Native build (`make host`) and test suite (`make test`, 88 checks)
+- [x] Native build (`make host`) and test suite (`make test`, 92 checks)
 - [x] CLI client (`daemon/ps5ctl.py`)
 - [x] Validated on the PS5: status, exec, upload, path rejection, redeploy
 - [x] Recovers when the listening socket stops working; removes leftover
@@ -276,12 +279,20 @@ In suggested order:
    ends, so a long job looks dead until it finishes.
 5. **More script API**, only if agents ask for it: directory listing,
    timers.
-6. **Give ELF jobs the same manners as scripts** (decision 9): lower the
-   job process's priority from the daemon, if the console allows that for
-   another process.
-7. **Answer `status` when all 16 connections are taken.** With 16 jobs
-   running, a status call is refused as busy, so an agent cannot look at
-   the console exactly when it is working hardest.
+6. **Give ELF jobs the same manners as scripts** (decision 9). Looked
+   into, not done. A busy ELF job delays the daemon as scripts used to,
+   and one with 4 or more busy threads holds up every other ELF job until
+   it ends. The daemon can lower all threads of a job process with one
+   call, and that fixed most of the delay; making jobs take turns needed
+   the priority changed many times a second, and the console crashed
+   while a build that did so was being measured. Details and
+   what a safer attempt would look like: `probes/RESULTS.md`, "Busy ELF
+   jobs". Until then: an ELF job should not keep more than 3 threads busy
+   for long.
+7. **Answer `status` when all 16 connections are taken.** Done in daemon
+   0.5.1 on the PC: beyond the 16 connections that run jobs, 4 more are
+   accepted for status and shutdown only. Not yet run on the console (one
+   case in `make console-test` waits for it).
 8. **Find out why the listening socket dies** (decision 10). The daemon
    recovers, but the trigger is unknown.
 9. **Look into the slow CPUs and into what runs at priority 750.** CPUs 0 to 7 run at a quarter speed at the

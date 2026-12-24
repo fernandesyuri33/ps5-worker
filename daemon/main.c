@@ -59,6 +59,7 @@ int sceKernelConfiguredFlexibleMemorySize(size_t *);
 #include "protocol.h"
 
 #define IO_CHUNK (64 * 1024)
+#define STATUS_CONN_IDLE_S 5 /* idle limit of a status-only connection */
 /* Room for QuickJS's own 1 MiB stack limit plus the handlers' buffers. */
 #define CONN_STACK_SIZE (4 * 1024 * 1024)
 #define LOG_DIR "/data/ps5-worker"
@@ -76,6 +77,7 @@ static time_t g_started;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_conns;
+static int g_status_conns; /* connections beyond PS5D_MAX_CONNS, see status_conn_main */
 static int g_jobs_active;
 static int g_fast_slots; /* jobs that get the fast CPUs; 0: CPUs are alike */
 static int g_fast_busy;
@@ -1233,7 +1235,7 @@ static int handle_status(int cfd, uint32_t len) {
   read_sysinfo(&si);
 
   pthread_mutex_lock(&g_lock);
-  conns = g_conns;
+  conns = g_conns + g_status_conns;
   jobs_active = g_jobs_active;
   jobs_total = g_jobs_total;
   fast_busy = g_fast_busy;
@@ -1266,6 +1268,63 @@ static int handle_status(int cfd, uint32_t len) {
 }
 
 /* ---------------------------------------------------------- connection */
+
+static int handle_shutdown(int fd, uint32_t len) {
+  static const char bye[] = "shutting down\n";
+
+  logmsg("shutdown requested");
+  g_stop = 1;
+  if (discard(fd, len)) return -1;
+  return send_result(fd, PS5D_RES_EXIT_KNOWN, 0, bye, sizeof(bye) - 1);
+}
+
+/* A connection accepted while PS5D_MAX_CONNS others are open. With every
+   regular connection running a job, this is how a client can still ask
+   how the console is doing, or stop the daemon. It serves nothing else:
+   another request is refused as busy, unread, and the connection closed. */
+static void *status_conn_main(void *arg) {
+  int fd = (int)(intptr_t)arg;
+
+  for (;;) {
+    uint8_t hdr[5];
+    uint32_t len;
+    int rc;
+
+    if (read_full(fd, hdr, sizeof(hdr))) break;
+    len = get_be32(hdr);
+    if (len < 1 || len > PS5D_MAX_MSG) {
+      send_error(fd, "bad message length %u", len);
+      break;
+    }
+    len -= 1;
+    if (hdr[4] == PS5D_STATUS) {
+      rc = handle_status(fd, len);
+    } else if (hdr[4] == PS5D_SHUTDOWN) {
+      rc = handle_shutdown(fd, len);
+    } else {
+      int64_t until = ps5d_now_ms() + 1000;
+      struct timeval tv = {0, 200 * 1000};
+      uint8_t junk[4096];
+
+      send_error(fd, "busy: %d connections already open, only status is answered", PS5D_MAX_CONNS);
+      /* The client is still sending its request. Closing now would reset
+         the connection and could cost it the reply, so take what it sends
+         for a moment first. */
+      shutdown(fd, SHUT_WR);
+      setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+      while (ps5d_now_ms() < until && recv(fd, junk, sizeof(junk), 0) > 0) {
+      }
+      break;
+    }
+    if (rc || g_stop) break;
+  }
+
+  close(fd);
+  pthread_mutex_lock(&g_lock);
+  g_status_conns--;
+  pthread_mutex_unlock(&g_lock);
+  return NULL;
+}
 
 static void *conn_main(void *arg) {
   int fd = (int)(intptr_t)arg;
@@ -1300,14 +1359,9 @@ static void *conn_main(void *arg) {
       case PS5D_STATUS:
         rc = handle_status(fd, len);
         break;
-      case PS5D_SHUTDOWN: {
-        static const char bye[] = "shutting down\n";
-        logmsg("shutdown requested");
-        g_stop = 1;
-        rc = discard(fd, len);
-        if (!rc) rc = send_result(fd, PS5D_RES_EXIT_KNOWN, 0, bye, sizeof(bye) - 1);
+      case PS5D_SHUTDOWN:
+        rc = handle_shutdown(fd, len);
         break;
-      }
       default:
         rc = discard(fd, len);
         if (!rc) rc = send_error(fd, "unknown message type 0x%02x", hdr[4]);
@@ -1494,7 +1548,7 @@ int main(void) {
   while (!g_stop) {
     struct timeval tv = {.tv_sec = PS5D_IDLE_TIMEOUT_S, .tv_usec = 0};
     pthread_t tid;
-    int cfd = -1, busy, r, broken = 0;
+    int cfd = -1, busy, status_only, r, broken = 0;
     const char *why = "";
 
     /* The listening socket can die under us: on the console it does when
@@ -1534,20 +1588,29 @@ int main(void) {
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     pthread_mutex_lock(&g_lock);
-    busy = g_conns >= PS5D_MAX_CONNS;
-    if (!busy) g_conns++;
+    status_only = g_conns >= PS5D_MAX_CONNS;
+    busy = status_only && g_status_conns >= PS5D_STATUS_CONNS;
+    if (!status_only) g_conns++;
+    else if (!busy) g_status_conns++;
     pthread_mutex_unlock(&g_lock);
 
     if (busy) {
-      send_error(cfd, "busy: %d connections already open", PS5D_MAX_CONNS);
+      send_error(cfd, "busy: %d connections already open", PS5D_MAX_CONNS + PS5D_STATUS_CONNS);
       close(cfd);
       continue;
     }
-    if (pthread_create(&tid, &attr, conn_main, (void *)(intptr_t)cfd)) {
+    if (status_only) {
+      /* These are few and meant for one quick question: do not let an
+         idle one hold its place for long. */
+      struct timeval brief = {STATUS_CONN_IDLE_S, 0};
+      setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &brief, sizeof(brief));
+    }
+    if (pthread_create(&tid, &attr, status_only ? status_conn_main : conn_main, (void *)(intptr_t)cfd)) {
       send_error(cfd, "cannot start a worker thread");
       close(cfd);
       pthread_mutex_lock(&g_lock);
-      g_conns--;
+      if (status_only) g_status_conns--;
+      else g_conns--;
       pthread_mutex_unlock(&g_lock);
     }
   }
@@ -1558,7 +1621,7 @@ int main(void) {
   for (i = 0; i < 50; i++) {
     int conns;
     pthread_mutex_lock(&g_lock);
-    conns = g_conns;
+    conns = g_conns + g_status_conns;
     pthread_mutex_unlock(&g_lock);
     if (!conns) break;
     usleep(100 * 1000);

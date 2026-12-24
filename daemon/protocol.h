@@ -14,6 +14,12 @@
    time. The daemon closes a connection that stays idle for
    PS5D_IDLE_TIMEOUT_S seconds.
 
+   The daemon serves PS5D_MAX_CONNS connections at a time. While that many
+   are open, up to PS5D_STATUS_CONNS more are accepted for PS5D_STATUS and
+   PS5D_SHUTDOWN only: any other request on them is answered with
+   PS5D_ERROR ("busy: ...") and the connection is closed, as is any
+   connection beyond those.
+
    Requests (PC -> PS5)
 
      PS5D_EXEC      [u32 timeout_ms][ELF bytes]
@@ -88,7 +94,7 @@
 
 #pragma once
 
-#define PS5D_VERSION "0.5.0"
+#define PS5D_VERSION "0.5.1"
 
 #define PS5D_PORT 9078
 #define PS5D_LOADER_PORT 9021
@@ -117,4 +123,5 @@
 #define PS5D_SCRIPT_MEM_MAX_MB 4096
 #define PS5D_MAX_PATH 1024
 #define PS5D_MAX_CONNS 16
+#define PS5D_STATUS_CONNS 4 /* more, for status and shutdown only */
 #define PS5D_IDLE_TIMEOUT_S 30

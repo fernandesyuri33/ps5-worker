@@ -58,6 +58,12 @@ on 9078.
   missing, `ps5ctl.py` does not. Check that the console is reachable
   before planning work that needs it, and keep console-only checks behind
   `make console-test` so they run in one go.
+- The console is someone's own, and a crash costs them a storage check
+  and a new jailbreak. An experiment that acts on the kernel repeatedly
+  or on other processes (priorities, signals, affinity, memory) can crash
+  it: one did, see "Busy ELF jobs" in `probes/RESULTS.md`. Say what the
+  experiment does and get the owner's go-ahead before running one, and
+  make such calls once, not in a loop.
 - When a probe or a console test settles a question about the console,
   record it in `probes/RESULTS.md`.
 - Update `ROADMAP.md` when the state of a phase changes or a design

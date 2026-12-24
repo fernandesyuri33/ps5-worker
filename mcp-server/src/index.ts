@@ -186,8 +186,9 @@ server.registerTool(
       "",
       "`elf_path`: path on this PC of an ELF built with ps5-payload-sdk. It runs as its own process",
       "on the console, at native speed and with no sandbox. Its exit code is the program's own, or",
-      "128 + N if signal N ended it, or 124 if it timed out; a job that times out is killed. Prefer",
-      "`script` unless native code is needed.",
+      "128 + N if signal N ended it, or 124 if it timed out; a job that times out is killed. Keep a",
+      "native job to 3 busy threads or fewer: with more, other ELF jobs wait until it ends and the",
+      "worker gets slow to answer. Prefer `script` unless native code is needed.",
     ].join("\n"),
     inputSchema: {
       script: z.string().optional().describe("JavaScript source to run"),

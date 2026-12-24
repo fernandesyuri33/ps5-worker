@@ -326,14 +326,55 @@ def test_framing():
     conn.close()
 
     socks = [socket.create_connection((HOST, DPORT)) for _ in range(16)]
-    # The daemon accepts them one by one; ask until all 16 are counted.
+    # The daemon accepts them one by one; ask until all 16 are counted
+    # (the status call itself is the 17th).
     deadline = time.time() + 10
     while True:
         t, b = req(c.STATUS)
+        if (t == c.STATUS_RESP and json.loads(b)["conns_active"] == 17) or time.time() > deadline:
+            break
+        time.sleep(0.1)
+    check("status is answered with all 16 connections taken",
+          t == c.STATUS_RESP and json.loads(b)["conns_active"] == 17, (t, b))
+    t, b = req(c.SCRIPT, struct.pack(">II", 0, 0) + b"print(1)")
+    check("a job on a 17th connection is refused as busy", t == c.ERROR and b"busy" in b and b"only status" in b, (t, b))
+    conn = Conn()
+    first = conn.rr(c.STATUS)[0]
+    second = conn.rr(c.STATUS)[0]
+    conn.send(c.UPLOAD, struct.pack(">H", 5) + b"/tmp/" + b"x" * 100000)
+    third = conn.recv()
+    try:
+        conn.send(c.STATUS)
+        closed = conn.sock.recv(1) == b""
+    except OSError:
+        closed = True
+    conn.close()
+    check("a status-only connection answers status repeatedly, refuses the rest and closes",
+          (first, second, third[0]) == (c.STATUS_RESP, c.STATUS_RESP, c.ERROR) and b"busy" in third[1] and closed,
+          (first, second, third, closed))
+    extra = [socket.create_connection((HOST, DPORT)) for _ in range(4)]
+    deadline = time.time() + 10
+    while True:
+        try:
+            t, b = req(c.STATUS)
+        except (ConnectionError, OSError) as e:
+            t, b = None, repr(e).encode()
         if t == c.ERROR or time.time() > deadline:
             break
         time.sleep(0.1)
-    check("a 17th connection is refused as busy", t == c.ERROR and b"busy" in b, (t, b))
+    check("with the 4 status connections taken too, the next one is refused", t == c.ERROR and b"busy: 20" in b, (t, b))
+    t0 = time.time()
+    while time.time() - t0 < 8:
+        try:
+            t, b = req(c.STATUS)
+        except (ConnectionError, OSError) as e:
+            t, b = None, repr(e).encode()
+        if t == c.STATUS_RESP:
+            break
+        time.sleep(0.2)
+    check("idle status-only connections are dropped after a few seconds",
+          t == c.STATUS_RESP and 3 < time.time() - t0 < 8, (t, b, time.time() - t0))
+    [s.close() for s in extra]
     [s.close() for s in socks]
     time.sleep(0.5)
     check("connections are released", status()["conns_active"] == 1)

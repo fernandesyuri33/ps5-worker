@@ -25,7 +25,7 @@ import ps5ctl as c
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBES = os.path.join(HERE, "..", "probes")
 TEST_DIR = "/data/ps5-worker/test/"
-EXPECTED_VERSION = "0.5.0"
+EXPECTED_VERSION = "0.5.1"
 
 HOST = None
 PORT = None
@@ -200,6 +200,23 @@ def main():
     def _():
         t, b = upload("/system/ps5-worker-test", b"x")
         return expect(t == c.ERROR and b"inside /data/" in b, (t, b))
+
+    @case("status is answered while all 16 connections are taken")
+    def _():
+        socks = [socket.create_connection((HOST, PORT), timeout=10) for _ in range(16)]
+        try:
+            deadline = time.time() + 10
+            while True:
+                st = status()
+                if st["conns_active"] == 17 or time.time() > deadline:
+                    break
+                time.sleep(0.1)
+            t, b = req(c.SCRIPT, struct.pack(">II", 0, 0) + b"print(1)")
+        finally:
+            for s in socks:
+                s.close()
+        time.sleep(0.5)
+        return expect(st["conns_active"] == 17 and t == c.ERROR and b"only status" in b, (st["conns_active"], t, b))
 
     @case("download: an 8 MiB file comes back intact")
     def _():

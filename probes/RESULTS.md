@@ -327,6 +327,82 @@ tool calls sent at once (one status, two script jobs) all succeeded in
 under a second, each with the note that the daemon had been sent and
 started; the console then had one daemon, and the next call took 11 ms.
 
+## job_spin, p14_otherprio — Busy ELF Jobs, and Changing Their Priority
+
+`job_spin.elf` keeps N threads of native code busy for a few seconds. Run
+through daemon 0.5.0, which leaves ELF jobs at the priority they start
+with, 700.
+
+### What a busy ELF job does to everything else
+
+- Status calls sampled every 50 ms while the job ran, 6 rounds of 4 s per
+  thread count:
+
+  | Busy threads | Slowest status call | Rounds with a call over 150 ms |
+  |---|---|---|
+  | 1 | 38 ms | 0 of 6 |
+  | 5 | 122 ms | 0 of 6 (a second run of 8 rounds had one of 817 ms) |
+  | 8 | 1.1 s (2.1 s in a second run) | 6 of 6 |
+  | 16 | 1.5 s (3.3 s in a second run) | 1 of 6 |
+
+- Another ELF job sent while a job with 4 or more busy threads runs does
+  not come back until the busy job ends: a program that takes 0.5 s took
+  6.9 to 7.3 s, the rest of the busy job's 8 s. The daemon's log shows the
+  new process being created within about 110 ms; it then gets no CPU.
+  With 1 busy thread the second job took 0.64 s.
+- So ELF jobs have the problem that script jobs had before 0.4.0, and one
+  more: a job with as many busy threads as the loader has CPUs holds up
+  every other ELF job.
+
+### What can be changed from outside (p14)
+
+Tried from one payload on another, the probe's own `job_spin.elf`:
+
+- `rtprio(RTP_SET, pid, {RTP_PRIO_FIFO, 749})`: ✅ and it moves **every**
+  thread of the process (the job's threads reported 749 afterwards).
+- `sched_setparam(pid, 730)`: ✅ but it moves the main thread only.
+- `sched_getparam(pid)` reads the main thread's priority back.
+  `rtprio(RTP_LOOKUP, pid)` answers type 4, priority 767 whatever was set,
+  so it is of no use.
+- `kern.proc.pid` with threads: ❌ `ENOENT`. A payload cannot list another
+  process's threads, so `rtprio_thread` on them is out.
+- Inside the job, `pthread_getschedparam` keeps answering 700 after such a
+  change: libpthread reports its own copy. `rtprio_thread(RTP_LOOKUP, 0)`
+  gives the real value.
+- A change made within a few milliseconds of the process appearing does
+  not last: with the daemon setting 749 once, as soon as it had found the
+  job, the job's threads ended at 700. Setting it again every 100 ms, they
+  ended at 749.
+
+### Experimental daemon builds, not kept
+
+1. **ELF jobs set to 749 every 100 ms.** Status calls: none over 150 ms
+   with 5 and with 8 busy threads (8 rounds each); one stall of 4.5 s with
+   16. The job did about 15% less work than at 700. A second ELF job still
+   waited for the busy one to end (7.3 to 7.7 s): its threads are at the
+   same priority as the busy ones, and equal FIFO threads do not take
+   turns.
+2. **The same, and every 20 ms the job dropped to 767 for 1 ms.** A second
+   ELF job now came back in 1.7 to 2.9 s instead of 7. **Then the console
+   stopped answering**, during the next measurement (status calls while a
+   one-thread job ran in 4 s rounds): no reply to ping or on either port,
+   and still none twenty minutes later. The console was found switched
+   off, with no light on; it did not wake from the controller and needed
+   the power button, and on starting it reported that it had not been
+   shut down properly and checked its storage. So it crashed. The build
+   made about a hundred `rtprio` calls a second on another process, some
+   of them necessarily while that process was starting or exiting, and
+   that is the suspect; nothing else was running that had not run many
+   times before. It was not reproduced, on purpose.
+
+- **Conclusion: lowering an ELF job's priority from the daemon is
+  possible and helps, but the build that changed it many times a second
+  crashed the console, as far as can be told.** The daemon was put back
+  to 0.5.0 behaviour. Any further attempt should change priority rarely
+  (once or twice per job, well after the process has started and never
+  near its exit), and only with the console's owner knowing that it may
+  crash again.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to
@@ -338,7 +414,8 @@ know:
 5. Use all 16 CPUs, of which 8 run at a quarter speed, and choose only
    between the loader's five CPUs and "anywhere"
 6. See, signal, kill and watch the other payload processes
-7. Lower or raise a thread's priority within the FIFO class it starts in
+7. Lower or raise a thread's priority within the FIFO class it starts in,
+   and that of every thread of another payload at once
 
 What a payload has to do itself: give way. Threads are FIFO, so a busy
 thread that never sleeps keeps equal and lower threads off its CPU for as
