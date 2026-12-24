@@ -43,6 +43,14 @@
                     Reply: PS5D_RESULT with an exit code: 0 success,
                     1 uncaught error, 124 timed out.
 
+     PS5D_EXEC_STREAM, PS5D_SCRIPT_STREAM
+                    The same payloads as PS5D_EXEC and PS5D_SCRIPT, and the
+                    same jobs. The difference is the reply: the job's
+                    output is sent while the job runs, in any number of
+                    PS5D_OUTPUT messages, and PS5D_RESULT then carries
+                    only what had not been sent yet. A script's output
+                    goes out about four times a second.
+
      PS5D_UPLOAD    [u16 path_len][path][file bytes]
                     Write a file. `path` must be absolute, inside /data/,
                     with no "." or ".." components. Missing parent
@@ -75,6 +83,12 @@
                        `output` is what the job printed (for ELF jobs,
                        stdout and stderr interleaved).
 
+     PS5D_OUTPUT       [output]
+                       Part of the output of a job started with one of the
+                       _STREAM requests; never empty. The job's output is
+                       these parts in order, followed by the output in its
+                       PS5D_RESULT. PS5D_MAX_OUTPUT limits the total.
+
      PS5D_FILE         The bytes of the file, all of them. If the file gets
                        shorter while it is being sent, the daemon closes
                        the connection instead of completing the reply.
@@ -96,7 +110,7 @@
 
 #pragma once
 
-#define PS5D_VERSION "0.6.0"
+#define PS5D_VERSION "0.7.0"
 
 #define PS5D_PORT 9078
 #define PS5D_LOADER_PORT 9021
@@ -110,6 +124,9 @@
 #define PS5D_SCRIPT 0x07
 #define PS5D_DOWNLOAD 0x08
 #define PS5D_FILE 0x09
+#define PS5D_OUTPUT 0x0a
+#define PS5D_EXEC_STREAM 0x0b
+#define PS5D_SCRIPT_STREAM 0x0c
 #define PS5D_ERROR 0x7f
 
 #define PS5D_RES_EXIT_KNOWN 0x01 /* exit_code field is valid */

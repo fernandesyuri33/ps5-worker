@@ -227,6 +227,14 @@ static int send_msg(int fd, uint8_t type, const void *head, size_t head_len,
   return 0;
 }
 
+/* Sends the part of a job's output that the client does not have yet. */
+static int stream_output(int fd, struct outbuf *ob) {
+  if (ob->len == ob->sent) return 0;
+  if (send_msg(fd, PS5D_OUTPUT, NULL, 0, ob->data + ob->sent, ob->len - ob->sent)) return -1;
+  ob->sent = ob->len;
+  return 0;
+}
+
 static int send_error(int fd, const char *fmt, ...) {
   char msg[512];
   va_list ap;
@@ -536,7 +544,7 @@ static pid_t find_job(int lfd, const pid_t *before, int nbefore) {
 }
 
 /* Returns 0 to keep the connection, -1 to drop it. */
-static int handle_exec(int cfd, uint32_t len) {
+static int handle_exec(int cfd, uint32_t len, int stream) {
   uint8_t buf[IO_CHUNK];
   uint8_t tmo[4];
   uint32_t timeout_ms, left, elf_len;
@@ -698,6 +706,10 @@ static int handle_exec(int cfd, uint32_t len) {
         pf[0].fd = -1;
       } else {
         outbuf_append(&out, buf, k);
+        if (stream && stream_output(cfd, &out)) {
+          client_left = 1;
+          break;
+        }
       }
     }
   }
@@ -749,7 +761,7 @@ static int handle_exec(int cfd, uint32_t len) {
     return -1;
   }
   {
-    int rc = send_result(cfd, flags, exit_code, out.data, out.len);
+    int rc = send_result(cfd, flags, exit_code, out.data + out.sent, out.len - out.sent);
     free(out.data);
     return rc;
   }
@@ -874,6 +886,7 @@ struct script_job {
   int cfd;
   int *narrowed; /* the connection's thread is confined to the fast CPUs */
   int has_slot;
+  struct outbuf *stream; /* send the output as it comes; NULL: at the end */
 };
 
 /* Takes a fast slot for the job if one is free, or in any case if force. */
@@ -917,10 +930,12 @@ static int script_cancelled(void *arg) {
     fast_slot_take(sj, 0);
     if (sj->has_slot) logmsg("script: moved to the fast cpus");
   }
+  /* A client that does not take the output is as good as gone. */
+  if (sj->stream && stream_output(sj->cfd, sj->stream)) return 1;
   return client_gone(sj->cfd);
 }
 
-static int handle_script(int cfd, uint32_t len, int *narrowed) {
+static int handle_script(int cfd, uint32_t len, int *narrowed, int stream) {
   struct script_job sj = {.cfd = cfd, .narrowed = narrowed};
   uint8_t head[8];
   struct script_opts opts = {0};
@@ -945,6 +960,7 @@ static int handle_script(int cfd, uint32_t len, int *narrowed) {
   opts.mem_limit = (size_t)mem_mb << 20;
   opts.cancelled = script_cancelled;
   opts.cancel_arg = &sj;
+  if (stream) sj.stream = &out;
 
   if (src_len > PS5D_MAX_SCRIPT) {
     if (discard(cfd, src_len)) return -1;
@@ -983,7 +999,7 @@ static int handle_script(int cfd, uint32_t len, int *narrowed) {
          out.truncated ? " (truncated)" : "");
 
   rc = res.cancelled ? -1
-                     : send_result(cfd, flags, res.exit_code, out.data, out.len);
+                     : send_result(cfd, flags, res.exit_code, out.data + out.sent, out.len - out.sent);
   free(out.data);
   return rc;
 }
@@ -1417,10 +1433,12 @@ static void *conn_main(void *arg) {
 
     switch (hdr[4]) {
       case PS5D_EXEC:
-        rc = handle_exec(fd, len);
+      case PS5D_EXEC_STREAM:
+        rc = handle_exec(fd, len, hdr[4] == PS5D_EXEC_STREAM);
         break;
       case PS5D_SCRIPT:
-        rc = handle_script(fd, len, &narrowed);
+      case PS5D_SCRIPT_STREAM:
+        rc = handle_script(fd, len, &narrowed, hdr[4] == PS5D_SCRIPT_STREAM);
         break;
       case PS5D_UPLOAD:
         rc = handle_upload(fd, len);

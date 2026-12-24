@@ -83,9 +83,9 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-test("lists the four tools", async () => {
+test("lists the five tools", async () => {
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((t) => t.name).sort(), ["ps5_download", "ps5_run", "ps5_status", "ps5_upload"]);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ["ps5_download", "ps5_job", "ps5_run", "ps5_status", "ps5_upload"]);
 });
 
 test("ps5_status describes the daemon", async () => {
@@ -238,6 +238,86 @@ test("ps5_download reports a local path it cannot write", async () => {
   const res = await call("ps5_download", { remote_path: root + "out/result.json", local_path: root + "out/result.json/x" });
   assert.equal(res.isError, true);
   assert.match(res.text, /^cannot write /);
+});
+
+const busyWait = (ms) => `{ const t = Date.now(); while (Date.now() - t < ${ms}) {} }`;
+
+test("a background job hands over its output while it runs, then its result", async () => {
+  assert.equal((await call("ps5_job")).text, "no background jobs");
+
+  const started = await call("ps5_run", {
+    script: `print('first'); ${busyWait(1500)} print('second')`,
+    background: true,
+  });
+  assert.equal(started.isError, false, started.text);
+  const id = Number(started.text.match(/^job (\d+) started in the background \(script, timeout 60 s\)/)?.[1]);
+  assert.ok(id > 0, started.text);
+
+  const early = await call("ps5_job", { job_id: id, wait_seconds: 0.7 });
+  assert.match(early.text, new RegExp(`^job ${id} \\(script\\): running for \\d+\\.\\d s\n--- output since the last call ---\nfirst\n$`));
+
+  const list = await call("ps5_job");
+  assert.match(list.text, new RegExp(`^job ${id} \\(script\\): running for \\d+\\.\\d s, 0 bytes of output not read yet$`));
+
+  const t0 = Date.now();
+  const end = await call("ps5_job", { job_id: id, wait_seconds: 30 });
+  assert.ok(Date.now() - t0 < 5000, "waiting did not return when the job ended");
+  assert.match(end.text, new RegExp(`^job ${id} \\(script\\): finished after \\d+\\.\\d s\nexit code: 0\n--- output since the last call ---\nsecond\n$`));
+
+  const again = await call("ps5_job", { job_id: id });
+  assert.match(again.text, /finished after \d+\.\d s\nexit code: 0\n\(no new output\)$/);
+});
+
+test("a background job can be stopped, and the console then stops it too", async () => {
+  const started = await call("ps5_run", { script: "print('spinning'); for (;;) {}", background: true, timeout_seconds: 600 });
+  const id = Number(started.text.match(/^job (\d+) started/)?.[1]);
+  assert.ok(id > 0, started.text);
+
+  const stopped = await call("ps5_job", { job_id: id, stop: true });
+  assert.equal(stopped.isError, false);
+  assert.match(stopped.text, new RegExp(`^job ${id} \\(script\\): stopped after`));
+  for (let i = 0; ; i++) {
+    const st = await call("ps5_status");
+    if (/jobs: 0 running/.test(st.text)) break;
+    assert.ok(i < 50, "the job kept running on the daemon: " + st.text);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  assert.match((await call("ps5_job", { job_id: id, stop: true })).text, /stopped after/);
+});
+
+test("a background job that times out or fails says so", async () => {
+  const slow = await call("ps5_run", { script: "print('a'); for (;;) {}", background: true, timeout_seconds: 1 });
+  const slowId = Number(slow.text.match(/^job (\d+) started/)?.[1]);
+  const bad = await call("ps5_run", { script: `${busyWait(600)} throw new Error('late failure')`, background: true });
+  const badId = Number(bad.text.match(/^job (\d+) started/)?.[1]);
+  assert.ok(slowId > 0 && badId > 0, slow.text + bad.text);
+
+  const slowEnd = await call("ps5_job", { job_id: slowId, wait_seconds: 30 });
+  assert.match(slowEnd.text, /finished after \d+\.\d s\nexit code: 124\ntimed out after 1 s; its output is partial\n--- output since the last call ---\na\n/);
+  const badEnd = await call("ps5_job", { job_id: badId, wait_seconds: 30 });
+  assert.match(badEnd.text, /finished after \d+\.\d s\nexit code: 1\n--- output since the last call ---\nUncaught: Error: late failure/);
+});
+
+test("an ELF job runs in the background too", async () => {
+  const elf = path.join(tmp, "bg.elf");
+  writeFileSync(elf, Buffer.concat([Buffer.from("\x7fELF"), Buffer.alloc(996)]));
+  const started = await call("ps5_run", { elf_path: elf, background: true });
+  const id = Number(started.text.match(/^job (\d+) started in the background \(ELF, /)?.[1]);
+  assert.ok(id > 0, started.text);
+  const end = await call("ps5_job", { job_id: id, wait_seconds: 30 });
+  assert.match(end.text, /\(ELF\): finished after .*\nexit code: unknown[^\n]*\n--- output since the last call ---\nloader got 1000 bytes\n$/);
+});
+
+test("ps5_job reports an unknown job, and a background job the daemon refuses is reported at once", async () => {
+  const none = await call("ps5_job", { job_id: 9999 });
+  assert.equal(none.isError, true);
+  assert.match(none.text, /no background job 9999/);
+
+  const notElf = path.join(tmp, "not.elf");
+  writeFileSync(notElf, "this is not an ELF");
+  const res = await call("ps5_run", { elf_path: notElf, background: true });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /not an ELF/);
 });
 
 test("jobs sent in parallel all complete", async () => {

@@ -25,7 +25,7 @@ import ps5ctl as c
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBES = os.path.join(HERE, "..", "probes")
 TEST_DIR = "/data/ps5-worker/test/"
-EXPECTED_VERSION = "0.6.0"
+EXPECTED_VERSION = "0.7.0"
 
 HOST = None
 PORT = None
@@ -72,6 +72,16 @@ def upload(path, data):
 def download(path):
     p = path.encode()
     return req(c.DOWNLOAD, struct.pack(">H", len(p)) + p)
+
+
+def stream(msg_type, payload):
+    """Send a _STREAM request; returns [(seconds since sent, type, body), ...] up to the final reply."""
+    frames = []
+    t0 = time.time()
+    t, b = c.request_stream(HOST, PORT, msg_type, payload,
+                            lambda part: frames.append((time.time() - t0, c.OUTPUT, part)))
+    frames.append((time.time() - t0, t, b))
+    return frames
 
 
 def info(text):
@@ -208,6 +218,27 @@ def main():
         prios = [line.split("priority ")[1].split(",")[0] for line in out.splitlines() if "priority" in line]
         info(f"priorities at the end: {', '.join(prios)}")
         return expect(code == 0 and prios == ["749"] * 3, (flags, code, out))
+
+    @case("stream: a script's output arrives while it runs")
+    def _():
+        src = "print('first'); const t = Date.now(); while (Date.now() - t < 1500) {} print('second')"
+        fr = stream(c.SCRIPT_STREAM, struct.pack(">II", 20000, 0) + src.encode())
+        out = b"".join(b for _, k, b in fr[:-1]) + fr[-1][2][5:]
+        info("parts: " + ", ".join(f"{t:.2f} s {len(b)} bytes" for t, k, b in fr))
+        return expect(fr[0][1] == c.OUTPUT and fr[0][2] == b"first\n" and fr[0][0] < 1.0 and fr[-1][0] >= 1.4
+                      and fr[-1][1] == c.RESULT and out == b"first\nsecond\n", fr)
+
+    @case("stream: an ELF job's output arrives while it runs")
+    def _():
+        with open(os.path.join(PROBES, "job_ticks.elf"), "rb") as f:
+            elf = f.read()
+        fr = stream(c.EXEC_STREAM, struct.pack(">I", 20000) + elf)
+        out = b"".join(b for _, k, b in fr[:-1]) + fr[-1][2][5:]
+        flags, code = fr[-1][2][0], struct.unpack(">i", fr[-1][2][1:5])[0]
+        info("parts: " + ", ".join(f"{t:.2f} s {len(b)} bytes" for t, k, b in fr))
+        return expect(len(fr) >= 3 and fr[0][1] == c.OUTPUT and fr[0][2].startswith(b"tick 1\n") and fr[0][0] < 0.8
+                      and fr[-1][0] >= 1.1 and out == b"tick 1\ntick 2\ntick 3\ntick 4\n"
+                      and (flags, code) == (c.RES_EXIT_KNOWN, 5), fr)
 
     @case("status is answered while all 16 connections are taken")
     def _():

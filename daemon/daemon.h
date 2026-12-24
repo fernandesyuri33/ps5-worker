@@ -14,6 +14,7 @@ struct outbuf {
   uint8_t *data;
   size_t len, cap;
   int truncated;
+  size_t sent; /* of a streaming job: how much the client already has */
 };
 
 void outbuf_append(struct outbuf *ob, const void *data, size_t n);

@@ -21,9 +21,9 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 0 | Probes: what the console lets a payload do | Done |
 | 1 | Job daemon: ELF jobs, upload, status | Done, validated on the console |
 | 2 | JavaScript jobs (QuickJS inside the daemon) | Done, validated on the console |
-| 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_download`, `ps5_status` | Done, validated against the console |
+| 3 | MCP server: `ps5_run`, `ps5_job`, `ps5_upload`, `ps5_download`, `ps5_status` | Done, validated against the console |
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
-| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** Only streaming output for long jobs is left |
+| 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
 | 6 | Real compute: native-speed jobs | Not started |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
@@ -82,7 +82,7 @@ The daemon does not survive a restart of the console (autostart is phase
 1. Switch the PS5 on, run the jailbreak, make sure the ELF loader listens
    on port 9021.
 2. `cd daemon && make deploy`, or `make console-test` to deploy and run the
-   36 console cases (about a minute; expect `all passed`).
+   38 console cases (about a minute; expect `all passed`).
 3. `.mcp.json` registers the MCP server for Claude Code sessions started in
    this repository (it asks for approval once). For another agent host,
    see "Registering the MCP server" below.
@@ -187,6 +187,21 @@ tests after that point report "lost the daemon": redeploy with
    its ELF loader still have to be started by whatever starts them today.
    `PS5_AUTO_DEPLOY=0` switches it off. It also covers a daemon whose
    listening socket died for good (decision 10).
+12. **Long jobs: output is streamed, and the MCP server holds background
+   jobs.** An MCP tool call returns nothing until it ends, so streaming
+   alone would not let an agent watch a job. The parts are: in the
+   protocol, two request types that are answered with the output in
+   pieces while the job runs (the plain ones are unchanged, so nothing
+   that worked before depends on this); in the MCP server,
+   `background: true` on `ps5_run`, which returns a job number at once,
+   and `ps5_job`, which returns the output since the previous call, waits
+   up to 5 minutes for the end, or stops the job. The daemon still ties a
+   job to the connection that started it; the server keeps that
+   connection. So background jobs last as long as the server process,
+   that is, the agent session: there are no jobs that survive it, by
+   choice, because a job nobody is connected to is a job nobody can stop.
+   Script output goes out about four times a second, from the same place
+   that checks whether the client is still there.
 
 ## Phases
 
@@ -211,7 +226,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Wire protocol (`daemon/protocol.h`)
 - [x] exec / upload / status / shutdown, one thread per connection
 - [x] A new deploy replaces the running instance
-- [x] Native build (`make host`) and test suite (`make test`, 96 checks)
+- [x] Native build (`make host`) and test suite (`make test`, 108 checks)
 - [x] CLI client (`daemon/ps5ctl.py`)
 - [x] Validated on the PS5: status, exec, upload, path rejection, redeploy
 - [x] Recovers when the listening socket stops working; removes leftover
@@ -231,8 +246,8 @@ tests after that point report "lost the daemon": redeploy with
 
 - [x] TCP client for the wire protocol (`src/protocol.ts`)
 - [x] Tools: `ps5_run` (JS source or local ELF), `ps5_upload`, `ps5_status`,
-      and since 0.5.0 `ps5_download`
-- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 25 tests)
+      since 0.5.0 `ps5_download`, since 0.7.0 `ps5_job` and background jobs
+- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 30 tests)
 - [x] Registration for Claude Code (`.mcp.json`)
 
 ### Phase 4 — Console validation — done
@@ -257,9 +272,11 @@ have enough stack (runaway recursion raises `RangeError`), QuickJS works
 on the console's libc, and the reported clock stays at 800 MHz under load
 (the CPUs differ in speed instead, see decision 8).
 
-### Phase 5 — Practical for daily use — in progress
+### Phase 5 — Practical for daily use — done, with open questions
 
-In suggested order:
+Items 1 to 4, 6 and 7 are done. Item 5 waits for someone to need it. Items
+8 and 9, and the turn-taking in item 6, are open questions about the
+console.
 
 1. **Get files back: `ps5_download`.** Done in daemon 0.5.0 and validated
    on the console: one more message type, one more tool. A download
@@ -278,8 +295,11 @@ In suggested order:
    ELF loader and carries on. Starting it on the console itself, with no
    PC involved, would need a list of payloads to start, and this console
    has none (probe 13).
-4. **Streaming output for long jobs.** Today output arrives when the job
-   ends, so a long job looks dead until it finishes.
+4. **Streaming output for long jobs.** Done in daemon 0.7.0 and validated
+   on the console (decision 12): the daemon sends a job's output while it
+   runs, `ps5ctl.py` prints it as it comes, and the MCP server runs jobs
+   in the background, with `ps5_job` to read the new output, wait or
+   stop.
 5. **More script API**, only if agents ask for it: directory listing,
    timers.
 6. **Give ELF jobs the same manners as scripts** (decision 9). Done in

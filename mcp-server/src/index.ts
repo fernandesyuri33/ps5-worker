@@ -27,13 +27,17 @@ import { z } from "zod";
 
 import {
   ConnectionError,
+  DaemonError,
   type Endpoint,
   type JobResult,
+  type StreamingJob,
   download,
   getStatus,
   runElf,
   runScript,
   sendToLoader,
+  startElf,
+  startScript,
   upload,
 } from "./protocol.js";
 
@@ -135,7 +139,8 @@ async function guarded(body: () => Promise<ToolResult>): Promise<ToolResult> {
   }
 }
 
-function formatJob(result: JobResult, timeoutS: number): string {
+/** How a job ended, one fact per line. */
+function describeResult(result: JobResult, timeoutS: number, partial = "the output below is partial"): string[] {
   const lines: string[] = [];
   lines.push(
     result.exitCode === null
@@ -145,11 +150,16 @@ function formatJob(result: JobResult, timeoutS: number): string {
   if (result.timedOut) {
     lines.push(
       result.stillRunning
-        ? `timed out after ${timeoutS} s and could not be stopped: the job may still be running on the console; the output below is partial`
-        : `timed out after ${timeoutS} s; the output below is partial`,
+        ? `timed out after ${timeoutS} s and could not be stopped: the job may still be running on the console; ${partial}`
+        : `timed out after ${timeoutS} s; ${partial}`,
     );
   }
   if (result.truncated) lines.push("output was cut at the daemon's 8 MiB limit");
+  return lines;
+}
+
+function formatJob(result: JobResult, timeoutS: number): string {
+  const lines = describeResult(result, timeoutS);
   const output = result.output.toString("utf8");
   lines.push(output.length ? "--- output ---" : "(no output)");
   return output.length ? lines.join("\n") + "\n" + output : lines.join("\n");
@@ -158,7 +168,7 @@ function formatJob(result: JobResult, timeoutS: number): string {
 const gib = (bytes: number | null) => (bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(2)} GiB`);
 const orUnknown = (v: number | null, unit: string) => (v === null ? "unknown" : `${v}${unit}`);
 
-const server = new McpServer({ name: "ps5-worker", version: "0.6.0" });
+const server = new McpServer({ name: "ps5-worker", version: "0.7.0" });
 
 server.registerTool(
   "ps5_run",
@@ -177,6 +187,10 @@ server.registerTool(
       "  ps5.writeFile(path, data)       data: string, ArrayBuffer or typed array",
       "Output is kept up to 8 MiB. For a larger or binary result, write a file and fetch it with",
       "ps5_download.",
+      "",
+      "A call returns when the job ends. For a job that takes long, pass `background: true`: the",
+      "call returns a job number at once, and ps5_job gives the job's output as it is produced,",
+      "waits for it or stops it.",
       "Top-level await works. There are no timers (setTimeout), no network, no imports and no",
       "Node.js APIs. A script is single-threaded; to use more cores, call this tool several times in",
       "parallel (up to 16 jobs at once). The console's cores are not alike: only a few jobs at a time",
@@ -207,9 +221,13 @@ server.registerTool(
         .max(4096)
         .optional()
         .describe("Memory limit for a script, in MiB (default 1024, max 4096)"),
+      background: z
+        .boolean()
+        .optional()
+        .describe("Return at once with a job number; follow the job with ps5_job"),
     },
   },
-  ({ script, elf_path, timeout_seconds, memory_mb }) =>
+  ({ script, elf_path, timeout_seconds, memory_mb, background }) =>
     guarded(async () => {
       if ((script === undefined) === (elf_path === undefined)) {
         return failure("Give exactly one of `script` or `elf_path`.");
@@ -218,6 +236,13 @@ server.registerTool(
       const timeoutMs = Math.round(timeoutS * 1000);
 
       if (script !== undefined) {
+        if (background) {
+          return withDaemon((ep) =>
+            startBackground("script", timeoutS, (onOutput) =>
+              startScript(ep, script, timeoutMs, memory_mb ?? 0, onOutput),
+            ),
+          );
+        }
         return withDaemon(async (ep) =>
           text(formatJob(await runScript(ep, script, timeoutMs, memory_mb ?? 0), timeoutS)),
         );
@@ -225,7 +250,177 @@ server.registerTool(
       const elf = await readFile(elf_path!).catch((err: Error) => {
         throw new Error(`cannot read ${elf_path}: ${err.message}`);
       });
+      if (background) {
+        return withDaemon((ep) =>
+          startBackground("ELF", timeoutS, (onOutput) => startElf(ep, elf, timeoutMs, onOutput)),
+        );
+      }
       return withDaemon(async (ep) => text(formatJob(await runElf(ep, elf, timeoutMs), timeoutS)));
+    }),
+);
+
+/**
+ * Background jobs. The daemon ties a job to the connection that started it,
+ * so this server keeps the connection and the output until the agent asks
+ * with ps5_job. They live as long as this server process does.
+ */
+interface BackgroundJob {
+  id: number;
+  kind: string;
+  timeoutS: number;
+  startedAt: number;
+  endedAt: number | null;
+  state: "running" | "finished" | "failed" | "stopped";
+  result: JobResult | null;
+  error: string | null;
+  /** Output that no ps5_job call has returned yet. */
+  unread: Buffer[];
+  settled: Promise<void>;
+  cancel(): void;
+}
+
+const MAX_ENDED_JOBS = 20;
+const START_GRACE_MS = 400;
+const MAX_WAIT_S = 300;
+const jobs = new Map<number, BackgroundJob>();
+let nextJobId = 1;
+
+/** Forget the oldest ended jobs beyond MAX_ENDED_JOBS. */
+function pruneJobs(): void {
+  const ended = [...jobs.values()].filter((j) => j.state !== "running");
+  for (const job of ended.slice(0, Math.max(0, ended.length - MAX_ENDED_JOBS))) jobs.delete(job.id);
+}
+
+/**
+ * Start a job in the background. Problems that show at once (no daemon, a
+ * request the daemon refuses) are thrown, so that the caller reports them
+ * and withDaemon can start a missing daemon; later ones end up in the job.
+ */
+async function startBackground(
+  kind: string,
+  timeoutS: number,
+  start: (onOutput: (part: Buffer) => void) => StreamingJob,
+): Promise<ToolResult> {
+  const unread: Buffer[] = [];
+  const running = start((part) => unread.push(part));
+  const job: BackgroundJob = {
+    id: 0,
+    kind,
+    timeoutS,
+    startedAt: Date.now(),
+    endedAt: null,
+    state: "running",
+    result: null,
+    error: null,
+    unread,
+    cancel: running.cancel,
+    settled: Promise.resolve(),
+  };
+  job.settled = running.done.then(
+    (result) => {
+      if (job.state !== "running") return;
+      job.state = "finished";
+      job.result = result;
+      if (result.output.length) unread.push(result.output);
+      job.endedAt = Date.now();
+    },
+    (err: Error) => {
+      if (job.state !== "running") return;
+      job.state = "failed";
+      job.error = err.message;
+      job.endedAt = Date.now();
+    },
+  );
+
+  await Promise.race([job.settled, new Promise((r) => setTimeout(r, START_GRACE_MS))]);
+  if (job.state === "failed" && !unread.length) {
+    const err = await running.done.then(
+      () => null,
+      (e: Error) => e,
+    );
+    if (err instanceof DaemonError && /unknown message type/.test(err.message)) {
+      throw new Error(
+        "The daemon on the console is older than this server and cannot run jobs in the background. Deploy the current one: cd daemon && make deploy.",
+      );
+    }
+    throw err ?? new Error(job.error ?? "the job could not be started");
+  }
+  job.id = nextJobId++;
+  jobs.set(job.id, job);
+  pruneJobs();
+  return text(
+    `job ${job.id} started in the background (${kind}, timeout ${timeoutS} s).\n` +
+      "Use ps5_job to read its output, wait for it or stop it.",
+  );
+}
+
+const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;
+
+/** The state of a background job and the output not returned before. */
+function reportJob(job: BackgroundJob): ToolResult {
+  const ran = seconds((job.endedAt ?? Date.now()) - job.startedAt);
+  const lines: string[] = [];
+  if (job.state === "running") lines.push(`job ${job.id} (${job.kind}): running for ${ran}`);
+  else if (job.state === "stopped") lines.push(`job ${job.id} (${job.kind}): stopped after ${ran}`);
+  else if (job.state === "failed") lines.push(`job ${job.id} (${job.kind}): failed after ${ran}: ${job.error}`);
+  else {
+    lines.push(`job ${job.id} (${job.kind}): finished after ${ran}`);
+    lines.push(...describeResult(job.result!, job.timeoutS, "its output is partial"));
+  }
+  const output = Buffer.concat(job.unread).toString("utf8");
+  job.unread.length = 0;
+  lines.push(output.length ? "--- output since the last call ---" : "(no new output)");
+  const all = output.length ? lines.join("\n") + "\n" + output : lines.join("\n");
+  return job.state === "failed" ? failure(all) : text(all);
+}
+
+server.registerTool(
+  "ps5_job",
+  {
+    title: "Follow a background job on the PS5",
+    description: [
+      "Read the state and the new output of a job started with ps5_run and `background: true`.",
+      "Each call returns the output produced since the previous call for that job, so nothing is repeated.",
+      "`wait_seconds` waits that long for the job to end and returns sooner if it does; use it instead of polling in a tight loop.",
+      "`stop: true` stops the job. Without `job_id` the call lists the background jobs.",
+      "Background jobs belong to this session: they stop when the session's connection to the PS5 worker ends.",
+    ].join("\n"),
+    inputSchema: {
+      job_id: z.number().int().positive().optional().describe("The job, as ps5_run reported it; omit to list jobs"),
+      wait_seconds: z
+        .number()
+        .min(0)
+        .max(MAX_WAIT_S)
+        .optional()
+        .describe(`Wait up to this many seconds for the job to end (default 0, max ${MAX_WAIT_S})`),
+      stop: z.boolean().optional().describe("Stop the job"),
+    },
+  },
+  ({ job_id, wait_seconds, stop }) =>
+    guarded(async () => {
+      if (job_id === undefined) {
+        if (!jobs.size) return text("no background jobs");
+        return text(
+          [...jobs.values()]
+            .map((j) => {
+              const ran = seconds((j.endedAt ?? Date.now()) - j.startedAt);
+              const unread = j.unread.reduce((n, b) => n + b.length, 0);
+              const how = j.state === "running" ? `running for ${ran}` : `${j.state} after ${ran}`;
+              return `job ${j.id} (${j.kind}): ${how}, ${unread} bytes of output not read yet`;
+            })
+            .join("\n"),
+        );
+      }
+      const job = jobs.get(job_id);
+      if (!job) return failure(`There is no background job ${job_id}. Call ps5_job without job_id to list them.`);
+      if (stop && job.state === "running") {
+        job.state = "stopped";
+        job.endedAt = Date.now();
+        job.cancel();
+      } else if (wait_seconds && job.state === "running") {
+        await Promise.race([job.settled, new Promise((r) => setTimeout(r, wait_seconds * 1000))]);
+      }
+      return reportJob(job);
     }),
 );
 

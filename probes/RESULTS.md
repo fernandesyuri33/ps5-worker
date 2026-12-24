@@ -438,6 +438,21 @@ sampled every 50 ms while `job_spin` ran, 4 rounds of 4 s each):
 - `make console-test`: 36 cases passed, among them a job whose three
   threads report priority 749 at the end.
 
+## Daemon 0.7.0 — Output While the Job Runs
+
+`make console-test` (38 cases), the two new ones:
+
+- A script that prints, computes for 1.5 s and prints again: the first
+  line reached the PC after 0.26 s, the second with the result at 1.51 s.
+- An ELF job that prints four lines 300 ms apart: they arrived at 0.42,
+  0.69, 0.99 and 1.34 s, the result at 1.59 s, exit code 5.
+
+Through the MCP server against the console: a background script job that
+prints once a second for 4 s was read in two calls (one line after 2 s,
+the other three when it ended), with a foreground job answered in 14 ms
+in between; a second job that never ends was stopped, and the daemon then
+counted no job running.
+
 ## Daemon 0.5.1 — After the Restart
 
 `make console-test` right after the console was restarted and jailbroken

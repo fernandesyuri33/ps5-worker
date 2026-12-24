@@ -11,6 +11,8 @@
   ps5ctl.py download /data/remote_file [local_file]
   ps5ctl.py shutdown
 
+exec and script print the job's output as it is produced.
+
 The console's address comes from --host, else the PS5_HOST environment
 variable, else the .env file at the repository root (see .env.example).
 """
@@ -23,6 +25,7 @@ import struct
 import sys
 
 EXEC, UPLOAD, STATUS, RESULT, STATUS_RESP, SHUTDOWN, SCRIPT, DOWNLOAD, FILE, ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x7F
+OUTPUT, EXEC_STREAM, SCRIPT_STREAM = 0x0A, 0x0B, 0x0C
 RES_EXIT_KNOWN, RES_TIMED_OUT, RES_TRUNCATED, RES_STILL_RUNNING = 1, 2, 4, 8
 
 
@@ -65,6 +68,25 @@ def request(host, port, msg_type, payload=b""):
         sock.sendall(struct.pack(">IB", 1 + len(payload), msg_type) + payload)
         length, reply_type = struct.unpack(">IB", recv_exact(sock, 5))
         return reply_type, recv_exact(sock, length - 1)
+
+
+def request_stream(host, port, msg_type, payload, on_output):
+    """Like request, for the _STREAM requests: passes each part of the job's
+    output to on_output as it arrives and returns the final reply."""
+    with socket.create_connection((host, port), timeout=10) as sock:
+        sock.settimeout(None)
+        sock.sendall(struct.pack(">IB", 1 + len(payload), msg_type) + payload)
+        while True:
+            length, reply_type = struct.unpack(">IB", recv_exact(sock, 5))
+            body = recv_exact(sock, length - 1)
+            if reply_type != OUTPUT:
+                return reply_type, body
+            on_output(body)
+
+
+def write_output(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.flush()
 
 
 def show(reply_type, body):
@@ -127,7 +149,7 @@ def main():
         with open(args.elf, "rb") as f:
             elf = f.read()
         payload = struct.pack(">I", int(args.timeout * 1000)) + elf
-        reply = request(args.host, args.port, EXEC, payload)
+        reply = request_stream(args.host, args.port, EXEC_STREAM, payload, write_output)
     elif args.cmd == "script":
         if args.eval is not None:
             source = args.eval.encode()
@@ -137,7 +159,7 @@ def main():
             with open(args.file, "rb") as f:
                 source = f.read()
         payload = struct.pack(">II", int(args.timeout * 1000), args.memory) + source
-        reply = request(args.host, args.port, SCRIPT, payload)
+        reply = request_stream(args.host, args.port, SCRIPT_STREAM, payload, write_output)
     elif args.cmd == "download":
         path = args.remote.encode()
         reply = request(args.host, args.port, DOWNLOAD, struct.pack(">H", len(path)) + path)

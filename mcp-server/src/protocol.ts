@@ -21,6 +21,9 @@ export const MSG = {
   SCRIPT: 0x07,
   DOWNLOAD: 0x08,
   FILE: 0x09,
+  OUTPUT: 0x0a,
+  EXEC_STREAM: 0x0b,
+  SCRIPT_STREAM: 0x0c,
   ERROR: 0x7f,
 } as const;
 
@@ -233,6 +236,121 @@ export async function download(ep: Endpoint, remotePath: string): Promise<Buffer
   const pathLen = Buffer.alloc(2);
   pathLen.writeUInt16BE(path.length, 0);
   return expect(await request(ep, MSG.DOWNLOAD, [pathLen, path], TRANSFER_TIMEOUT_MS), MSG.FILE);
+}
+
+/** A job whose output is delivered while it runs. */
+export interface StreamingJob {
+  /** The job's result. Its `output` is only what `onOutput` did not get. */
+  done: Promise<JobResult>;
+  /** Close the connection, which makes the daemon stop the job. */
+  cancel(): void;
+}
+
+/**
+ * Send one of the _STREAM requests: every part of the job's output goes to
+ * `onOutput` as it arrives.
+ */
+function stream(
+  ep: Endpoint,
+  type: number,
+  payload: Buffer[],
+  replyTimeoutMs: number,
+  onOutput: (part: Buffer) => void,
+): StreamingJob {
+  let cancel = () => {};
+  const done = new Promise<JobResult>((resolve, reject) => {
+    const where = `${ep.host}:${ep.port}`;
+    const socket = net.connect({ host: ep.host, port: ep.port });
+    let pending: Buffer = Buffer.alloc(0);
+    let settled = false;
+
+    const finish = (err: Error | null, result?: JobResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(result!);
+    };
+    cancel = () => finish(new ConnectionError("the job was stopped"));
+
+    let timer = setTimeout(() => {
+      finish(
+        new ConnectionError(
+          `cannot reach the PS5 daemon at ${where} (no answer in ${CONNECT_TIMEOUT_MS / 1000} s). ` +
+            `Is the console on and the daemon deployed?`,
+        ),
+      );
+    }, CONNECT_TIMEOUT_MS);
+
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      if (replyTimeoutMs > 0) {
+        timer = setTimeout(() => {
+          finish(new ConnectionError(`the PS5 daemon at ${where} did not finish the job within ${replyTimeoutMs / 1000} s`));
+        }, replyTimeoutMs);
+      }
+      const header = Buffer.alloc(5);
+      header.writeUInt32BE(
+        payload.reduce((n, b) => n + b.length, 1),
+        0,
+      );
+      header.writeUInt8(type, 4);
+      socket.write(Buffer.concat([header, ...payload]));
+    });
+
+    socket.on("data", (chunk: Buffer) => {
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+      while (!settled && pending.length >= 5) {
+        const length = pending.readUInt32BE(0);
+        if (length < 1) {
+          finish(new ConnectionError(`malformed reply from ${where}`));
+          return;
+        }
+        if (pending.length < 4 + length) return;
+        const kind = pending.readUInt8(4);
+        const body = pending.subarray(5, 4 + length);
+        pending = pending.subarray(4 + length);
+        if (kind === MSG.OUTPUT) {
+          onOutput(Buffer.from(body));
+          continue;
+        }
+        try {
+          finish(null, parseResult(expect({ type: kind, body }, MSG.RESULT)));
+        } catch (err) {
+          finish(err as Error);
+        }
+      }
+    });
+
+    socket.on("error", (err: NodeJS.ErrnoException) => {
+      const failed = new ConnectionError(`connection to the PS5 daemon at ${where} failed: ${err.message}.`);
+      failed.refused = err.code === "ECONNREFUSED";
+      finish(failed);
+    });
+
+    socket.on("close", () => {
+      finish(new ConnectionError(`the PS5 daemon at ${where} closed the connection before the job ended`));
+    });
+  });
+  return { done, cancel: () => cancel() };
+}
+
+/** Like runScript, with the output delivered while the script runs. */
+export function startScript(
+  ep: Endpoint,
+  source: string,
+  timeoutMs: number,
+  memoryMb: number,
+  onOutput: (part: Buffer) => void,
+): StreamingJob {
+  const payload = [u32(timeoutMs), u32(memoryMb), Buffer.from(source, "utf8")];
+  return stream(ep, MSG.SCRIPT_STREAM, payload, replyTimeout(timeoutMs), onOutput);
+}
+
+/** Like runElf, with the output delivered while the job runs. */
+export function startElf(ep: Endpoint, elf: Buffer, timeoutMs: number, onOutput: (part: Buffer) => void): StreamingJob {
+  return stream(ep, MSG.EXEC_STREAM, [u32(timeoutMs), elf], replyTimeout(timeoutMs), onOutput);
 }
 
 /**

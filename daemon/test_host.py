@@ -168,6 +168,112 @@ class Conn:
         self.sock.close()
 
 
+def stream(msg_type, payload, conn=None):
+    """Send a _STREAM request; returns [(seconds since sent, type, body), ...] up to the final reply."""
+    own = conn is None
+    if own:
+        conn = Conn()
+    t0 = time.time()
+    conn.send(msg_type, payload)
+    frames = []
+    while True:
+        t, b = conn.recv()
+        frames.append((time.time() - t0, t, b))
+        if t != c.OUTPUT:
+            break
+    if own:
+        conn.close()
+    return frames
+
+
+def stream_js(source, timeout_ms=10000, conn=None):
+    return stream(c.SCRIPT_STREAM, struct.pack(">II", timeout_ms, 0) + source.encode(), conn)
+
+
+def joined(frames):
+    """The job's whole output, and the flags and exit code of its result."""
+    assert frames[-1][1] == c.RESULT, frames[-1]
+    flags, code, tail = parse(frames[-1][2])
+    return b"".join(b for _, _, b in frames[:-1]) + tail, flags, code
+
+
+def test_stream():
+    known = c.RES_EXIT_KNOWN
+    wait = "const t = Date.now(); while (Date.now() - t < %d) {}"
+
+    fr = stream_js(f"print('first'); {wait % 800}; print('second')")
+    out, flags, code = joined(fr)
+    check("a streaming script sends its output while it runs",
+          len(fr) >= 2 and fr[0][1] == c.OUTPUT and fr[0][2] == b"first\n" and fr[0][0] < 0.6
+          and fr[-1][0] >= 0.75 and out == b"first\nsecond\n" and (flags, code) == (known, 0),
+          [(round(t, 2), k, b[:40]) for t, k, b in fr])
+    check("the result of a streaming job carries only what was not sent yet",
+          parse(fr[-1][2])[2] == b"second\n", fr[-1])
+
+    fr = stream_js("1 + 1")
+    check("a streaming script that prints nothing gets just the result",
+          len(fr) == 1 and joined(fr) == (b"", known, 0), fr)
+
+    fr = stream_js(f"for (let i = 0; i < 40; i++) {{ print('line', i, 'x'.repeat(50000)); {wait % 20} }}")
+    out, flags, code = joined(fr)
+    want = b"".join(b"line %d %s\n" % (i, b"x" * 50000) for i in range(40))
+    check("a streamed output arrives whole and in order, in several parts",
+          out == want and len(fr) >= 3 and all(b for _, k, b in fr[:-1]) and (flags, code) == (known, 0),
+          (len(out), len(want), len(fr)))
+
+    fr = stream_js(f"print('x'); {wait % 500}; throw new Error('boom')")
+    out, flags, code = joined(fr)
+    check("a streaming script that fails sends its output, then the error",
+          fr[0][2] == b"x\n" and out.startswith(b"x\n") and b"Error: boom" in out and (flags, code) == (known, 1),
+          (out, flags, code))
+
+    fr = stream_js("print('start'); for (;;) {}", 700)
+    out, flags, code = joined(fr)
+    check("a streaming script that times out has sent its output by then",
+          fr[0][2] == b"start\n" and fr[0][0] < 0.6 and (flags, code) == (known | c.RES_TIMED_OUT, 124)
+          and out.startswith(b"start\n"), (out[:80], flags, code))
+
+    fr = stream_js(f"const s = 'y'.repeat(1 << 20); for (let i = 0; i < 9; i++) {{ print(s); {wait % 100} }}")
+    out, flags, code = joined(fr)
+    check("a streamed output is cut at 8 MiB in all",
+          len(out) == 8 << 20 and flags == known | c.RES_TRUNCATED and len(fr) >= 3, (len(out), flags, len(fr)))
+
+    fr = stream(c.EXEC_STREAM, struct.pack(">I", 10000) + MAGIC + b"proc:echo one; sleep 0.8; echo two; exit 3\0")
+    out, flags, code = joined(fr)
+    check("a streaming ELF job sends its output while it runs",
+          len(fr) >= 2 and fr[0][2] == b"one\n" and fr[0][0] < 0.6 and fr[-1][0] >= 0.75
+          and out == b"one\ntwo\n" and (flags, code) == (known, 3), [(round(t, 2), k, b[:40]) for t, k, b in fr])
+
+    plain = run_elf(MAGIC + b"hi")
+    fr = stream(c.EXEC_STREAM, struct.pack(">I", 0) + MAGIC + b"hi")
+    check("a streaming ELF job whose process is not identified gives the same output",
+          joined(fr)[0] == parse(plain[1])[2] != b"", (fr, plain))
+
+    conn = Conn()
+    a = joined(stream_js(f"print(1); {wait % 400}; print(2)", conn=conn))[0]
+    b = conn.rr(c.SCRIPT, struct.pack(">II", 0, 0) + b"print(3)")
+    d = joined(stream_js("print(4)", conn=conn))[0]
+    e = conn.rr(c.STATUS)[0]
+    conn.close()
+    check("streaming and plain requests mix on one connection",
+          (a, parse(b[1])[2], d, e) == (b"1\n2\n", b"3\n", b"4\n", c.STATUS_RESP), (a, b, d, e))
+
+    conn = Conn()
+    conn.send(c.SCRIPT_STREAM, struct.pack(">II", 0, 0) + b"print('going'); for (;;) {}")
+    first = conn.recv()
+    running = status()["jobs_active"]
+    conn.close()
+    deadline = time.time() + 5
+    while status()["jobs_active"] and time.time() < deadline:
+        time.sleep(0.1)
+    check("a streaming job stops when its client leaves",
+          first == (c.OUTPUT, b"going\n") and running == 1 and status()["jobs_active"] == 0, (first, running))
+
+    t, b = req(c.SCRIPT_STREAM, b"abc")
+    t2, b2 = req(c.EXEC_STREAM, struct.pack(">I", 0) + b"JUNKJUNK")
+    check("streaming requests are checked like the plain ones", (t, t2) == (c.ERROR, c.ERROR), (b, b2))
+
+
 def test_status():
     st = status()
     check("status", st["version"] and st["ncpu"] > 0 and st["ncpu_usable"] > 0
@@ -729,6 +835,7 @@ def main():
         test_upload()
         test_download()
         test_script()
+        test_stream()
         test_fast_slots()
         test_listener_recovery(first)
         check("the daemon survived every test", first.poll() is None)
