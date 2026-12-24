@@ -81,9 +81,9 @@ after(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-test("lists the three tools", async () => {
+test("lists the four tools", async () => {
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((t) => t.name).sort(), ["ps5_run", "ps5_status", "ps5_upload"]);
+  assert.deepEqual(tools.map((t) => t.name).sort(), ["ps5_download", "ps5_run", "ps5_status", "ps5_upload"]);
 });
 
 test("ps5_status describes the daemon", async () => {
@@ -191,6 +191,51 @@ test("ps5_upload needs exactly one of local_path and content", async () => {
   const res = await call("ps5_upload", { remote_path: root + "x" });
   assert.equal(res.isError, true);
   assert.match(res.text, /exactly one/);
+});
+
+test("ps5_download returns a text file that a script wrote", async () => {
+  await call("ps5_run", { script: "ps5.writeFile(ps5.dataDir + 'out/result.json', JSON.stringify({ n: 42, s: 'ação' }))" });
+  const res = await call("ps5_download", { remote_path: root + "out/result.json" });
+  assert.equal(res.isError, false);
+  assert.equal(res.text, '{"n":42,"s":"ação"}');
+});
+
+test("ps5_download saves a binary file byte for byte, creating directories", async () => {
+  const data = Buffer.from(Array.from({ length: 700000 }, (_, i) => (i * 131 + (i >> 9)) & 0xff));
+  writeFileSync(root + "out/blob.bin", data);
+  const local = path.join(tmp, "fetched", "deep", "blob.bin");
+  const res = await call("ps5_download", { remote_path: root + "out/blob.bin", local_path: local });
+  assert.equal(res.isError, false);
+  assert.equal(res.text, `saved 700000 bytes to ${local}`);
+  assert.ok(readFileSync(local).equals(data));
+});
+
+test("ps5_download asks for local_path when the file is binary or large", async () => {
+  const binary = await call("ps5_download", { remote_path: root + "out/blob.bin" });
+  assert.equal(binary.isError, true);
+  assert.match(binary.text, /too many to return as text\. Give `local_path`/);
+
+  writeFileSync(root + "out/small.bin", Buffer.from([0x66, 0xff, 0xfe, 0x00]));
+  const small = await call("ps5_download", { remote_path: root + "out/small.bin" });
+  assert.equal(small.isError, true);
+  assert.match(small.text, /\(4 bytes\) is not UTF-8 text\. Give `local_path`/);
+});
+
+test("ps5_download reports a missing file and a path outside the data directory", async () => {
+  const missing = await call("ps5_download", { remote_path: root + "out/nothing-here" });
+  assert.equal(missing.isError, true);
+  assert.match(missing.text, /cannot open .*nothing-here/);
+
+  writeFileSync(tmp + "/private.txt", "x");
+  const outside = await call("ps5_download", { remote_path: tmp + "/private.txt" });
+  assert.equal(outside.isError, true);
+  assert.match(outside.text, /path must be a file inside/);
+});
+
+test("ps5_download reports a local path it cannot write", async () => {
+  const res = await call("ps5_download", { remote_path: root + "out/result.json", local_path: root + "out/result.json/x" });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /^cannot write /);
 });
 
 test("jobs sent in parallel all complete", async () => {

@@ -25,7 +25,7 @@ import ps5ctl as c
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBES = os.path.join(HERE, "..", "probes")
 TEST_DIR = "/data/ps5-worker/test/"
-EXPECTED_VERSION = "0.4.0"
+EXPECTED_VERSION = "0.5.0"
 
 HOST = None
 PORT = None
@@ -67,6 +67,11 @@ def run_elf(name, timeout_ms=30000):
 def upload(path, data):
     p = path.encode()
     return req(c.UPLOAD, struct.pack(">H", len(p)) + p + data)
+
+
+def download(path):
+    p = path.encode()
+    return req(c.DOWNLOAD, struct.pack(">H", len(p)) + p)
 
 
 def info(text):
@@ -195,6 +200,37 @@ def main():
     def _():
         t, b = upload("/system/ps5-worker-test", b"x")
         return expect(t == c.ERROR and b"inside /data/" in b, (t, b))
+
+    @case("download: an 8 MiB file comes back intact")
+    def _():
+        blob = os.urandom(8 << 20)
+        t0 = time.time()
+        t, b = upload(TEST_DIR + "dl.bin", blob)
+        t1 = time.time()
+        if t != c.RESULT:
+            return repr((t, b))
+        t, b = download(TEST_DIR + "dl.bin")
+        t2 = time.time()
+        info(f"upload {8 / (t1 - t0):.0f} MiB/s, download {8 / (t2 - t1):.0f} MiB/s")
+        return expect(t == c.FILE and b == blob, (t, len(b), b[:80]))
+
+    @case("download: a binary file that a script wrote")
+    def _():
+        f, code, out = js(f"""
+            const a = new Uint8Array(300000);
+            for (let i = 0; i < a.length; i++) a[i] = (i * 7 + (i >> 8)) & 255;
+            ps5.writeFile('{TEST_DIR}made.bin', a);
+        """)
+        t, b = download(TEST_DIR + "made.bin")
+        want = bytes((i * 7 + (i >> 8)) & 255 for i in range(300000))
+        return expect(code == 0 and t == c.FILE and b == want, (code, out, t, len(b)))
+
+    @case("download: a missing file, a directory and a path outside /data/ are refused")
+    def _():
+        replies = [download(TEST_DIR + "no-such-file"), download(TEST_DIR.rstrip("/")),
+                   download("/system/ps5-worker-test")]
+        return expect([t for t, _ in replies] == [c.ERROR] * 3 and b"cannot open" in replies[0][1]
+                      and b"not a regular file" in replies[1][1] and b"inside /data/" in replies[2][1], replies)
 
     # Each job counts how much work it gets done in a fixed time, so the
     # sum is a throughput and slow CPUs do not hide behind a finish time.

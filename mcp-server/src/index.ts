@@ -14,14 +14,15 @@
  * configuration and is never hard-coded.
  */
 
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { type Endpoint, type JobResult, getStatus, runElf, runScript, upload } from "./protocol.js";
+import { type Endpoint, type JobResult, download, getStatus, runElf, runScript, upload } from "./protocol.js";
 
 try {
   // Variables already in the environment win over the file.
@@ -43,6 +44,8 @@ function endpoint(): Endpoint {
 
 const DEFAULT_TIMEOUT_S = 60;
 const MAX_TIMEOUT_S = 6 * 60 * 60;
+/** Largest file that ps5_download hands back as text instead of saving it. */
+const MAX_INLINE_BYTES = 256 * 1024;
 
 type ToolResult = { content: { type: "text"; text: string }[]; isError?: boolean };
 
@@ -81,7 +84,7 @@ function formatJob(result: JobResult, timeoutS: number): string {
 const gib = (bytes: number | null) => (bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(2)} GiB`);
 const orUnknown = (v: number | null, unit: string) => (v === null ? "unknown" : `${v}${unit}`);
 
-const server = new McpServer({ name: "ps5-worker", version: "0.4.0" });
+const server = new McpServer({ name: "ps5-worker", version: "0.5.0" });
 
 server.registerTool(
   "ps5_run",
@@ -98,6 +101,8 @@ server.registerTool(
       "  ps5.readFile(path)              file contents as a string",
       "  ps5.readFileBytes(path)         file contents as a Uint8Array",
       "  ps5.writeFile(path, data)       data: string, ArrayBuffer or typed array",
+      "Output is kept up to 8 MiB. For a larger or binary result, write a file and fetch it with",
+      "ps5_download.",
       "Top-level await works. There are no timers (setTimeout), no network, no imports and no",
       "Node.js APIs. A script is single-threaded; to use more cores, call this tool several times in",
       "parallel (up to 16 jobs at once). The console's cores are not alike: only a few jobs at a time",
@@ -174,6 +179,48 @@ server.registerTool(
               throw new Error(`cannot read ${local_path}: ${err.message}`);
             });
       return text(await upload(endpoint(), remote_path, data));
+    }),
+);
+
+server.registerTool(
+  "ps5_download",
+  {
+    title: "Download a file from the PS5",
+    description: [
+      "Read a file from the PS5, for example one that a job wrote with ps5.writeFile.",
+      "With `local_path` the file is saved on this PC, byte for byte; missing directories are created and an existing file is replaced.",
+      `Without it the content comes back as text, which works for UTF-8 files of up to ${MAX_INLINE_BYTES / 1024} KiB.`,
+      "`remote_path` must be an absolute path inside /data/. One download carries at most 512 MiB.",
+    ].join("\n"),
+    inputSchema: {
+      remote_path: z.string().describe("File on the PS5, inside /data/"),
+      local_path: z.string().optional().describe("Where to save the file on this PC"),
+    },
+  },
+  ({ remote_path, local_path }) =>
+    guarded(async () => {
+      const data = await download(endpoint(), remote_path);
+      if (local_path !== undefined) {
+        try {
+          await mkdir(path.dirname(path.resolve(local_path)), { recursive: true });
+          await writeFile(local_path, data);
+        } catch (err) {
+          throw new Error(`cannot write ${local_path}: ${(err as Error).message}`);
+        }
+        return text(`saved ${data.length} bytes to ${local_path}`);
+      }
+      if (data.length > MAX_INLINE_BYTES) {
+        return failure(
+          `${remote_path} has ${data.length} bytes, too many to return as text. Give \`local_path\` to save it on this PC.`,
+        );
+      }
+      try {
+        return text(new TextDecoder("utf-8", { fatal: true }).decode(data));
+      } catch {
+        return failure(
+          `${remote_path} (${data.length} bytes) is not UTF-8 text. Give \`local_path\` to save it on this PC.`,
+        );
+      }
     }),
 );
 

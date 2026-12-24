@@ -21,9 +21,9 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 0 | Probes: what the console lets a payload do | Done |
 | 1 | Job daemon: ELF jobs, upload, status | Done, validated on the console |
 | 2 | JavaScript jobs (QuickJS inside the daemon) | Done, validated on the console |
-| 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_status` | Done, validated against the console |
+| 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_download`, `ps5_status` | Done, validated against the console |
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
-| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** ELF job control done; file download is next |
+| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** File download and ELF job control done; autostart is next |
 | 6 | Real compute: native-speed jobs | Not started |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
@@ -44,7 +44,8 @@ Works:
   console's CPUs are not alike, so parallel jobs do not scale evenly: see
   the figures below.
 - **Processing files.** Upload data with `ps5_upload`, read it in a script,
-  print the result.
+  print the result or write it to a file and fetch that with
+  `ps5_download`.
 - **Native code.** An ELF built on the PC with ps5-payload-sdk runs at full
   speed as its own process. Its exit code comes back, and it is killed if
   it runs past its timeout or its caller goes away.
@@ -52,8 +53,8 @@ Works:
 Does not work:
 - No network, `npm` packages, imports, Node.js APIs or timers in scripts.
   Ordinary Node programs do not run. Neither does Python.
-- Results come back only as printed output, capped at 8 MiB. There is no
-  tool to fetch a file from the console (phase 5).
+- Printed output beyond 8 MiB per job is cut off; a larger result has to
+  go through a file and `ps5_download`.
 - No GPU.
 
 Speed, honestly: QuickJS is an interpreter with no JIT, typically tens of
@@ -81,7 +82,7 @@ The daemon does not survive a restart of the console (autostart is phase
 1. Switch the PS5 on, run the jailbreak, make sure the ELF loader listens
    on port 9021.
 2. `cd daemon && make deploy`, or `make console-test` to deploy and run the
-   31 console cases (about a minute; expect `all passed`).
+   34 console cases (about a minute; expect `all passed`).
 3. `.mcp.json` registers the MCP server for Claude Code sessions started in
    this repository (it asks for approval once). For another agent host,
    see "Registering the MCP server" below.
@@ -187,7 +188,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] Wire protocol (`daemon/protocol.h`)
 - [x] exec / upload / status / shutdown, one thread per connection
 - [x] A new deploy replaces the running instance
-- [x] Native build (`make host`) and test suite (`make test`, 77 checks)
+- [x] Native build (`make host`) and test suite (`make test`, 88 checks)
 - [x] CLI client (`daemon/ps5ctl.py`)
 - [x] Validated on the PS5: status, exec, upload, path rejection, redeploy
 - [x] Recovers when the listening socket stops working; removes leftover
@@ -206,8 +207,9 @@ tests after that point report "lost the daemon": redeploy with
 ### Phase 3 — MCP server (`mcp-server/`) — done, validated against the console
 
 - [x] TCP client for the wire protocol (`src/protocol.ts`)
-- [x] Tools: `ps5_run` (JS source or local ELF), `ps5_upload`, `ps5_status`
-- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 17 tests)
+- [x] Tools: `ps5_run` (JS source or local ELF), `ps5_upload`, `ps5_status`,
+      and since 0.5.0 `ps5_download`
+- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 22 tests)
 - [x] Registration for Claude Code (`.mcp.json`)
 
 ### Phase 4 — Console validation — done
@@ -236,9 +238,12 @@ on the console's libc, and the reported clock stays at 800 MHz under load
 
 In suggested order:
 
-1. **Get files back: `ps5_download`.** Results larger than 8 MiB, or binary
-   ones, currently have no way home. Small: one more message type in the
-   daemon, one more tool. Needs no new knowledge of the console.
+1. **Get files back: `ps5_download`.** Done in daemon 0.5.0 and validated
+   on the console: one more message type, one more tool. A download
+   carries one whole file of up to 512 MiB; without a local path the tool
+   returns the content as text, for UTF-8 files of up to 256 KiB. Not
+   there: directories, listing, and parts of a file (a script can list
+   and split).
 2. **Control ELF jobs: kill on timeout, report the exit code.** Done in
    daemon 0.4.0 and validated on the console (decision 1): exit codes,
    128 + signal for a job ended by a signal, kill on timeout and when the
@@ -294,8 +299,8 @@ Looked up on 2026-12-24 from their READMEs; none was tried here.
   and console management with an MCP server of 120+ tools, including
   `shell_run` (run a command on the console) and `payloads_send`. Its
   README lists it as tested on firmware 5.10, 9.60 and 13.60, with 14.00
-  to 14.22 not yet tested. Worth a look before building phase 5's file
-  download, since it already moves files both ways.
+  to 14.22 not yet tested. It moves files both ways, and whole
+  directories; this project's own transfer is one file per call.
 - **[Gl0ttis/ps5-mcp](https://github.com/Gl0ttis/ps5-mcp)** — a payload
   that is itself an MCP server on the console. Its `elf_run` starts an ELF
   through the loader on `127.0.0.1:9021` and returns what it printed, the
@@ -328,6 +333,7 @@ make console-test     # deploy, then run the tests that need the console
 ./ps5ctl.py script job.js --timeout 60 --memory 2048
 ./ps5ctl.py exec ../probes/p1_info.elf --timeout 20
 ./ps5ctl.py upload local.bin /data/ps5-worker/local.bin
+./ps5ctl.py download /data/ps5-worker/result.bin result.bin
 ./ps5ctl.py shutdown
 
 # MCP server

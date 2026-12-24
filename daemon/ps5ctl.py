@@ -8,6 +8,7 @@
   ps5ctl.py script job.js [--timeout SECONDS] [--memory MIB]
   ps5ctl.py script -e 'print(1 + 1)'
   ps5ctl.py upload local_file /data/remote_file
+  ps5ctl.py download /data/remote_file [local_file]
   ps5ctl.py shutdown
 
 The console's address comes from --host, else the PS5_HOST environment
@@ -21,7 +22,7 @@ import socket
 import struct
 import sys
 
-EXEC, UPLOAD, STATUS, RESULT, STATUS_RESP, SHUTDOWN, SCRIPT, ERROR = 1, 2, 3, 4, 5, 6, 7, 0x7F
+EXEC, UPLOAD, STATUS, RESULT, STATUS_RESP, SHUTDOWN, SCRIPT, DOWNLOAD, FILE, ERROR = 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x7F
 RES_EXIT_KNOWN, RES_TIMED_OUT, RES_TRUNCATED, RES_STILL_RUNNING = 1, 2, 4, 8
 
 
@@ -111,6 +112,9 @@ def main():
     p_upload = sub.add_parser("upload")
     p_upload.add_argument("local")
     p_upload.add_argument("remote")
+    p_download = sub.add_parser("download")
+    p_download.add_argument("remote")
+    p_download.add_argument("local", nargs="?", default="-", help="where to save it; default: standard output")
     args = parser.parse_args()
     if not args.host:
         parser.error(NO_HOST)
@@ -134,6 +138,18 @@ def main():
                 source = f.read()
         payload = struct.pack(">II", int(args.timeout * 1000), args.memory) + source
         reply = request(args.host, args.port, SCRIPT, payload)
+    elif args.cmd == "download":
+        path = args.remote.encode()
+        reply = request(args.host, args.port, DOWNLOAD, struct.pack(">H", len(path)) + path)
+        if reply[0] == FILE:
+            if args.local == "-":
+                sys.stdout.buffer.write(reply[1])
+                sys.stdout.flush()
+            else:
+                with open(args.local, "wb") as f:
+                    f.write(reply[1])
+            print(f"[{len(reply[1])} bytes]", file=sys.stderr)
+            return 0
     else:
         with open(args.local, "rb") as f:
             data = f.read()

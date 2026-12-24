@@ -14,8 +14,8 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
   runs JavaScript itself, in an embedded QuickJS with a timeout and a
   memory limit per job, and hands native ELF jobs to the ELF loader the
   jailbreak already provides.
-- **The MCP server** runs on the PC and gives agents three tools:
-  `ps5_run`, `ps5_upload` and `ps5_status`.
+- **The MCP server** runs on the PC and gives agents four tools:
+  `ps5_run`, `ps5_upload`, `ps5_download` and `ps5_status`.
 
 **Status: early, and working.** The daemon, JavaScript jobs and the MCP
 server are validated on a console (firmware 14.10). [ROADMAP.md](ROADMAP.md)
@@ -29,7 +29,8 @@ has the phases, what works today, the design decisions and what comes next;
 - Pure computation in parallel: up to 16 jobs at once, each with up to
   4 GiB of memory. On the console tested, 4 jobs at a time get full-speed
   cores and 16 jobs together do about 7 times the work of one.
-- Processing files you upload to the console.
+- Processing files you upload to the console, and fetching the files that
+  jobs write there.
 - Native code: an ELF built with the payload SDK runs as its own process,
   returns its exit code and is killed if it runs past its timeout.
 

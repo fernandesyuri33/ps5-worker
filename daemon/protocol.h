@@ -41,6 +41,12 @@
                     directories are created.
                     Reply: PS5D_RESULT with exit code 0.
 
+     PS5D_DOWNLOAD  [u16 path_len][path]
+                    Read a file. `path` follows the rules of PS5D_UPLOAD
+                    and must name a regular file of at most
+                    PS5D_MAX_DOWNLOAD bytes.
+                    Reply: PS5D_FILE.
+
      PS5D_STATUS    (no payload)
                     Reply: PS5D_STATUS_RESP.
 
@@ -61,6 +67,10 @@
                        `output` is what the job printed (for ELF jobs,
                        stdout and stderr interleaved).
 
+     PS5D_FILE         The bytes of the file, all of them. If the file gets
+                       shorter while it is being sent, the daemon closes
+                       the connection instead of completing the reply.
+
      PS5D_STATUS_RESP  UTF-8 JSON object. A value is null when the console
                        did not provide it. Keys: version, quickjs, pid, uptime_s, ncpu,
                        ncpu_usable (CPUs that jobs may run on), fast_slots
@@ -78,7 +88,7 @@
 
 #pragma once
 
-#define PS5D_VERSION "0.4.0"
+#define PS5D_VERSION "0.5.0"
 
 #define PS5D_PORT 9078
 #define PS5D_LOADER_PORT 9021
@@ -90,6 +100,8 @@
 #define PS5D_STATUS_RESP 0x05
 #define PS5D_SHUTDOWN 0x06
 #define PS5D_SCRIPT 0x07
+#define PS5D_DOWNLOAD 0x08
+#define PS5D_FILE 0x09
 #define PS5D_ERROR 0x7f
 
 #define PS5D_RES_EXIT_KNOWN 0x01 /* exit_code field is valid */
@@ -98,6 +110,7 @@
 #define PS5D_RES_STILL_RUNNING 0x08 /* timed out and could not be stopped */
 
 #define PS5D_MAX_MSG (512u << 20)   /* largest accepted request */
+#define PS5D_MAX_DOWNLOAD (512u << 20) /* largest file sent back */
 #define PS5D_MAX_OUTPUT (8u << 20)  /* job output kept per result */
 #define PS5D_MAX_SCRIPT (32u << 20)  /* largest script source */
 #define PS5D_SCRIPT_MEM_DEFAULT_MB 1024

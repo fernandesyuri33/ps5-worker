@@ -11,7 +11,7 @@ what is pending.
 
 ## Layout
 
-- `daemon/` — `main.c` (server, ELF jobs, upload, status), `script.c`
+- `daemon/` — `main.c` (server, ELF jobs, file transfer, status), `script.c`
   (JavaScript jobs, embedded QuickJS), `protocol.h` (wire protocol),
   `ps5ctl.py` (CLI client), `test_host.py`, `test_console.py`
 - `mcp-server/` — `src/protocol.ts` (protocol client), `src/index.ts`

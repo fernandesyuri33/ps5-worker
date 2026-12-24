@@ -1031,6 +1031,79 @@ static int handle_upload(int cfd, uint32_t len) {
   return send_result(cfd, PS5D_RES_EXIT_KNOWN, 0, msg, strlen(msg));
 }
 
+/* ------------------------------------------------------------ download */
+
+static int handle_download(int cfd, uint32_t len) {
+  uint8_t buf[IO_CHUNK];
+  uint8_t plen_be[2];
+  uint8_t hdr[5];
+  char path[PS5D_MAX_PATH];
+  struct stat st;
+  unsigned plen;
+  uint64_t left;
+  int fd;
+
+  if (len < 2) {
+    if (discard(cfd, len)) return -1;
+    return send_error(cfd, "download: payload too short");
+  }
+  if (read_full(cfd, plen_be, 2)) return -1;
+  plen = (plen_be[0] << 8) | plen_be[1];
+  len -= 2;
+  if (plen == 0 || plen >= sizeof(path) || plen != len) {
+    if (discard(cfd, len)) return -1;
+    return send_error(cfd, "download: bad path length %u", plen);
+  }
+  if (read_full(cfd, path, plen)) return -1;
+  path[plen] = '\0';
+
+  if (strlen(path) != plen || !ps5d_path_ok(path))
+    return send_error(cfd, "download: path must be a file inside %s", g_root);
+
+  /* Non-blocking, so that a FIFO someone left there cannot hold the
+     connection; it makes no difference to a regular file. */
+  fd = open(path, O_RDONLY | O_NONBLOCK);
+  if (fd < 0) return send_error(cfd, "download: cannot open %s: %s", path, strerror(errno));
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return send_error(cfd, "download: %s is not a regular file", path);
+  }
+  if ((uint64_t)st.st_size > PS5D_MAX_DOWNLOAD) {
+    close(fd);
+    return send_error(cfd, "download: %s has %llu bytes, more than the %u MiB that one download carries",
+                      path, (unsigned long long)st.st_size, PS5D_MAX_DOWNLOAD >> 20);
+  }
+
+  /* The length goes out before the bytes, so from here on the only way to
+     report a problem is to close the connection. */
+  left = (uint64_t)st.st_size;
+  put_be32(hdr, (uint32_t)(1 + left));
+  hdr[4] = PS5D_FILE;
+  if (write_full(cfd, hdr, sizeof(hdr))) {
+    close(fd);
+    return -1;
+  }
+  while (left) {
+    ssize_t n = read(fd, buf, left < sizeof(buf) ? (size_t)left : sizeof(buf));
+
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      logmsg("download: %s: %s, connection closed", path,
+             n ? strerror(errno) : "the file got shorter");
+      close(fd);
+      return -1;
+    }
+    if (write_full(cfd, buf, (size_t)n)) {
+      close(fd);
+      return -1;
+    }
+    left -= (uint64_t)n;
+  }
+  close(fd);
+  logmsg("download: %s, %llu bytes", path, (unsigned long long)st.st_size);
+  return 0;
+}
+
 /* -------------------------------------------------------------- status */
 
 #ifdef __PROSPERO__
@@ -1220,6 +1293,9 @@ static void *conn_main(void *arg) {
         break;
       case PS5D_UPLOAD:
         rc = handle_upload(fd, len);
+        break;
+      case PS5D_DOWNLOAD:
+        rc = handle_download(fd, len);
         break;
       case PS5D_STATUS:
         rc = handle_status(fd, len);

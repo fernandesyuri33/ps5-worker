@@ -294,6 +294,19 @@ known. In absolute terms 16 jobs do about as much as before (roughly
 10,900 units in 4 s against 11,500), and the pauses spread it far more
 evenly: the slowest of 16 jobs did 0.20 of a job alone before.
 
+## Daemon 0.5.0 — File Download
+
+`make console-test` (34 cases): an 8 MiB file uploaded and downloaded
+again arrives intact, as does a binary file written by a script; a missing
+file, a directory and a path outside `/data/` are refused. Through the MCP
+server: a job writes a JSON file and a 1 MiB binary one, `ps5_download`
+returns the first as text and saves the second on the PC, correct byte for
+byte.
+
+Speed, measured once with the 8 MiB file over the home network: upload
+9 MiB/s, download 6 MiB/s. Whether the network or the console's disk sets
+that was not looked into.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to

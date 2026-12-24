@@ -130,6 +130,11 @@ def upload(path, data):
     return req(c.UPLOAD, struct.pack(">H", len(p)) + p + data)
 
 
+def download(path):
+    p = path.encode() if isinstance(path, str) else path
+    return req(c.DOWNLOAD, struct.pack(">H", len(p)) + p)
+
+
 def parse(body):
     return body[0], struct.unpack(">i", body[1:5])[0], body[5:]
 
@@ -357,6 +362,71 @@ def test_upload():
     check("upload below a regular file fails cleanly", t == c.ERROR, (t, b))
     t, b = req(c.UPLOAD, struct.pack(">H", 5000) + b"x" * 100)
     check("upload rejects a bad path length", t == c.ERROR, (t, b))
+
+
+def test_download():
+    data = os.urandom(2345678)
+    target = ROOT + "dl/file.bin"
+    upload(target, data)
+    t, b = download(target)
+    check("download returns an uploaded file byte for byte", t == c.FILE and b == data, (t, len(b), b[:100]))
+    upload(ROOT + "dl/empty", b"")
+    t, b = download(ROOT + "dl/empty")
+    check("download of an empty file", (t, b) == (c.FILE, b""), (t, b))
+    js(f"ps5.writeFile('{ROOT}dl/from-script.txt', 'résultat: ' + 6 * 7)")
+    t, b = download(ROOT + "dl/from-script.txt")
+    check("download returns a file that a script wrote", (t, b) == (c.FILE, "résultat: 42".encode()), (t, b))
+
+    t, b = download(ROOT + "dl/missing")
+    check("download of a missing file is an error", t == c.ERROR and b"cannot open" in b, (t, b))
+    t, b = download(ROOT + "dl")
+    check("download of a directory is an error", t == c.ERROR and b"not a regular file" in b, (t, b))
+    os.mkfifo(ROOT + "dl/fifo")
+    done = []
+    th = threading.Thread(target=lambda: done.append(download(ROOT + "dl/fifo")), daemon=True)
+    th.start()
+    th.join(5)
+    check("download of a FIFO is an error and does not hang",
+          bool(done) and done[0][0] == c.ERROR and b"not a regular file" in done[0][1], done)
+    if not done:
+        # Unblock the daemon thread that is stuck opening the FIFO.
+        os.close(os.open(ROOT + "dl/fifo", os.O_WRONLY))
+    os.remove(ROOT + "dl/fifo")
+
+    secret = TMP + "/secret"
+    with open(secret, "w") as f:
+        f.write("not for download")
+    bad = [ROOT + "../secret", ROOT + "dl/../../secret", secret, "/etc/hostname", "relative", ROOT,
+           ROOT + "dl/", ROOT + "dl//file.bin", ROOT + "./dl/file.bin", ROOT + "dl/file.bin\0x"]
+    replies = [download(p) for p in bad]
+    check("download rejects paths outside the root",
+          all(t == c.ERROR and b"inside" in b for t, b in replies), list(zip(bad, replies)))
+    os.remove(secret)
+
+    p = target.encode()
+    t, b = req(c.DOWNLOAD, struct.pack(">H", 5000) + b"x" * 100)
+    t2, b2 = req(c.DOWNLOAD, struct.pack(">H", len(p)) + p + b"extra")
+    t3, b3 = req(c.DOWNLOAD, b"\0")
+    check("download rejects a bad path length", (t, t2, t3) == (c.ERROR,) * 3, (b, b2, b3))
+
+    big = ROOT + "dl/big"
+    with open(big, "wb") as f:
+        f.truncate((512 << 20) + 1)  # sparse: takes no disk space
+    t, b = download(big)
+    check("download refuses a file over the limit", t == c.ERROR and b"more than the 512 MiB" in b, (t, b[:200]))
+    os.remove(big)
+
+    conn = Conn()
+    kinds = [conn.rr(c.DOWNLOAD, struct.pack(">H", len(p)) + p), conn.rr(c.DOWNLOAD, b"\0\1x"),
+             conn.rr(c.DOWNLOAD, struct.pack(">H", len(p)) + p), conn.rr(c.STATUS)]
+    conn.close()
+    check("a connection stays usable across downloads",
+          [k[0] for k in kinds] == [c.FILE, c.ERROR, c.FILE, c.STATUS_RESP] and kinds[2][1] == data,
+          [(k[0], len(k[1])) for k in kinds])
+
+    with open(TMP + "/daemon.log") as f:
+        log = f.read()
+    check("downloads are logged", f"download: {target}, {len(data)} bytes" in log, log[-400:])
 
 
 def test_script():
@@ -601,6 +671,7 @@ def main():
         test_exec_job_control()
         test_framing()
         test_upload()
+        test_download()
         test_script()
         test_fast_slots()
         test_listener_recovery(first)

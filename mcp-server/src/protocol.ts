@@ -19,6 +19,8 @@ export const MSG = {
   STATUS_RESP: 0x05,
   SHUTDOWN: 0x06,
   SCRIPT: 0x07,
+  DOWNLOAD: 0x08,
+  FILE: 0x09,
   ERROR: 0x7f,
 } as const;
 
@@ -30,7 +32,7 @@ const RES_STILL_RUNNING = 0x08;
 const CONNECT_TIMEOUT_MS = 5_000;
 /** How long a request may take beyond the job's own timeout. */
 const REPLY_MARGIN_MS = 15_000;
-const UPLOAD_TIMEOUT_MS = 10 * 60_000;
+const TRANSFER_TIMEOUT_MS = 10 * 60_000;
 
 export interface Endpoint {
   host: string;
@@ -215,6 +217,15 @@ export async function upload(ep: Endpoint, remotePath: string, data: Buffer): Pr
   if (path.length === 0 || path.length > 0xffff) throw new DaemonError("remote path is empty or too long");
   const pathLen = Buffer.alloc(2);
   pathLen.writeUInt16BE(path.length, 0);
-  const reply = await request(ep, MSG.UPLOAD, [pathLen, path, data], UPLOAD_TIMEOUT_MS);
+  const reply = await request(ep, MSG.UPLOAD, [pathLen, path, data], TRANSFER_TIMEOUT_MS);
   return parseResult(expect(reply, MSG.RESULT)).output.toString("utf8").trim();
+}
+
+/** Read a file from the console. */
+export async function download(ep: Endpoint, remotePath: string): Promise<Buffer> {
+  const path = Buffer.from(remotePath, "utf8");
+  if (path.length === 0 || path.length > 0xffff) throw new DaemonError("remote path is empty or too long");
+  const pathLen = Buffer.alloc(2);
+  pathLen.writeUInt16BE(path.length, 0);
+  return expect(await request(ep, MSG.DOWNLOAD, [pathLen, path], TRANSFER_TIMEOUT_MS), MSG.FILE);
 }
