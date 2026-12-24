@@ -1094,11 +1094,275 @@ repository (`tests/vitest/` there).
   (exit code 137). Lowering the WebAssembly memory's ceiling to 1 GiB
   does not change that. The console answered before and after each run,
   with the same temperatures and free memory.
-- Not explained: the reservations involved are far smaller than the
-  eleven of 512 MiB that fit in the section above, and sixteen worker
-  threads start in a Node that has not loaded the bundler. What the
-  console counts against a process is not measured.
-- Not measured: more than one test thread, a real project.
+- Not explained at the time: the reservations involved are far smaller
+  than the eleven of 512 MiB that fit in the section above, and sixteen
+  worker threads start in a Node that has not loaded the bundler.
+- Explained and fixed later the same day; two and four test threads now
+  pass. See the sections from p26_vmlimit to "Worker Threads After the
+  Three Fixes" below.
+- Not measured: a real project.
+
+## p26_vmlimit — How Much a Process Can Map
+
+2026-12-24, run once with the owner's ok. The probe maps anonymous
+memory without an address hint, in chunks of one size, until the console
+refuses or the probe's own cap is reached, then unmaps everything before
+the next case. It never writes to the memory.
+
+| Case | Chunks granted | Total | Ended by |
+|------|----------------|-------|----------|
+| A: no access, 512 MiB | 13 | 6656 MiB | refusal (`ENOMEM`) |
+| B: no access, 128 MiB | 53 | 6784 MiB | refusal |
+| C: no access, 16 MiB | 429 | 6864 MiB | refusal |
+| D: read-write, 128 MiB | 48 | 6144 MiB | the probe's cap |
+| E: no access, 128 MiB, while holding 1 GiB read-write | 45 | 5760 MiB | refusal |
+| F: no access, 128 MiB, while holding 4 GiB read-write | 21 | 2688 MiB | refusal |
+| G: read-write-execute, 64 MiB | 32 | 2048 MiB | the probe's cap |
+| B again | 53 | 6784 MiB | refusal |
+
+- Every mapping without a hint lands in one window that starts at the
+  program image: `[0x200c7c000, 0x3adc7c000)` at the widest, about
+  6.8 GiB. Mappings are placed one after another in it.
+- A reservation with no access counts the same as memory that can be
+  written: 1 GiB held read-write leaves 1 GiB less to reserve, 4 GiB
+  leaves 4 GiB less.
+- The number of mappings was not the limit here: 429 of 16 MiB fit.
+- The "flexible memory" counter stayed at 8164 MiB through every case.
+  It does not move when memory is mapped without being written.
+- So a process on this console has about 6.8 GiB for everything it maps
+  this way, used or only reserved. The earlier limit of eleven V8
+  isolates at 512 MiB of code range each fits that window filling up.
+- Not measured: whether mappings placed outside the window by a hint
+  come out of the same total.
+
+## Node.js 24.11.1 — WebAssembly Memories and the Mapping Window
+
+This build of V8 has no trap handler, so a WebAssembly memory reserves
+its whole maximum. A module of a few kilobytes that declares a 4 GiB
+maximum, or none, then takes more than half of the window above; two of
+them, or one in each worker thread, do not fit.
+
+The port changes the rule for the console (`wasm-objects.cc`): a memory
+that is not shared reserves its initial size plus 16 MiB and grows by
+copy, as V8 already does on 32-bit systems; a shared memory cannot move,
+so it keeps the maximum its creator chose.
+
+`tests/node/wasm-memory.js` in the port's repository checks it on the
+console: twelve memories that each declare a 4 GiB maximum are created
+and kept (each maps 16 MiB), one grows to 100 MiB with its contents
+kept, and three shared memories of 1 GiB and eight worker threads fit
+next to them. Peak mapped: 5860 MiB, nothing refused. The script was
+not run on the console with the unpatched build.
+
+## The SDK's Path for Executable Memory Is Not Safe With Threads
+
+Found with vitest and two test threads, after the change above: V8 got
+`EPERM` from `mprotect` on a 128 MiB code range it had just reserved,
+and Node ended itself.
+
+Read from the SDK's source: its `mmap` and `mprotect` do not ask the
+kernel for executable memory. When `PROT_EXEC` is requested they call
+`kernel_mprotect`, which walks the kernel's tree of the process's
+mappings from user space, through one pair of sockets and one pipe the
+whole process shares, with no lock, and writes the protection of each
+entry directly. `dlopen`, `dlsym`, `dlclose` and `dladdr` read kernel
+memory the same way. Two threads in there at once can move each other's
+target address; and even one thread can miss an entry while the kernel
+reshapes the tree for a mapping made elsewhere, which the SDK reports
+as `EPERM`.
+
+The port's kit (`kit/src/ps5-vmlock.c`) puts one lock around `mmap`,
+`munmap`, `mprotect`, `madvise` and the four library calls, and repeats
+a request for executable memory that came back with `EPERM`, up to 50
+times. Measured on the console:
+
+- a small test (`tests/kit/vmlock.c`: executable memory mapped and run,
+  four threads mapping at once) passes;
+- with `PS5_VM_TRACE` set, Node prints each retry. In the runs of this
+  day a refused request passed at the first or second retry, a few
+  times per run with four threads, and no run failed for it again;
+- the lock is not free: over one `thread-scaling.js` run (about 4 s of
+  work in one, two and then four threads) the threads waited 1.1 to
+  2.0 s in all for it.
+
+Not reported to the SDK project, by decision: the kit's lock and retry
+cover it, so the port does not depend on a fix there.
+
+## p27_malloc — The Console's Allocator Under Threads
+
+2026-12-24. Each thread allocates and frees blocks of one size in a
+loop; the figure is microseconds per allocation in the slowest thread.
+"pair" frees each block at once; "batch" allocates 500 blocks and then
+frees the 500, which is what Node was doing.
+
+| Work | 1 thread | 2 threads | 4 threads |
+|------|----------|-----------|-----------|
+| pair, 64 bytes, console's `malloc` | 0.26 | 35.30 | 116.51 |
+| pair, 64 KiB, console's `malloc` | 0.27 | 94.95 | 279.47 |
+| batch, 64 KiB, console's `malloc` | 140.81 | 699.26 | 2694.04 |
+| pair, 64 bytes, mimalloc 2.5.6 linked in | 0.02 | 0.04 | 0.06 |
+| pair, 64 KiB, mimalloc | 0.04 | 0.05 | 0.06 |
+| batch, 64 KiB, mimalloc | 1.72 | 1.73 | 2.45 |
+
+One `mmap`, one write and `munmap` of 1 MiB: 12.8 µs in the run with
+the console's allocator, 5.9 µs in the run with mimalloc. Why the two
+runs differ was not looked at.
+
+- The console's allocator is fine with one thread and collapses with
+  more: a second thread makes each call over a hundred times slower.
+  Node allocates from every thread all the time, so every worker thread
+  made the whole program slower. `tests/node/thread-scaling.js` with
+  the console's allocator: 10.4 s of work with one thread, 35.2 s with
+  two, 85.9 s with four.
+- The kit now links mimalloc into the program and sends `malloc` and
+  friends to it (`kit/src/ps5-malloc.c`). What the console needed:
+  - mimalloc tells threads apart by the thread pointer register, which
+    reads as zero on the console; it is given `pthread_self()`;
+  - its per-thread pointer lives in a pthread key, because the
+    compiler's thread-local storage allocates with `malloc` on first
+    use;
+  - every block is aligned to 32 bytes. The SDK's compiler assumes it
+    (`__STDCPP_DEFAULT_NEW_ALIGNMENT__` is 32) and writes new objects
+    with 32-byte aligned vector instructions; with blocks aligned to 16
+    Node died with a bus error;
+  - the console's own libraries keep their allocator, and some hand the
+    program a block to free (`strdup`, `realpath`, ...). `free` and
+    `realloc` ask mimalloc whether a block is its own and pass the rest
+    on. A Node run sees 20 to 120 such blocks.
+
+## p28_madvise — What Giving Memory Back Does
+
+2026-12-24. One 256 MiB mapping, every 16 KiB page written, then each
+way of giving the pages back.
+
+| Step | Time | Contents afterwards |
+|------|------|---------------------|
+| first write to every page | 136.75 ms | |
+| second write | 2.34 ms | |
+| `madvise(MADV_DONTNEED)` | 11.84 ms | kept, 65536 of 65536 pages |
+| write again | 9.97 ms | |
+| `madvise(MADV_FREE)` | 7.31 ms | kept, 65536 of 65536 pages |
+| write again | 9.95 ms | |
+| map no-access memory over it, then read-write again | 15.81 ms | gone, 0 of 65536 |
+| write again | 10.01 ms | |
+| `munmap` | 15.71 ms | |
+
+- Neither `madvise` call empties the pages right away, unlike on Linux,
+  where `MADV_DONTNEED` does. A program must not count on reading zeros
+  after it.
+- After either call the next write costs four times a plain rewrite.
+- The flexible memory counter read 8164 MiB after every step, the 256
+  MiB of written pages included. It does not show what a process uses.
+- The port's allocator gives memory back with `MADV_FREE`, the cheaper
+  of the two.
+
+## Node.js 24.11.1 — Many Small Mappings at Scattered Addresses
+
+2026-12-24. With the allocator fixed, four busy threads still ended in
+refusals: `mmap` of 256 MiB for the allocator failed with `ENOMEM` 18
+times in one run of `thread-scaling.js`, with only 2537 to 2719 MiB
+mapped, far below the 6.8 GiB window.
+
+A counter of mapped pieces was added to the kit for this
+(`kit/src/ps5-vmtrack.c`, linked on request; the console has no `/proc`
+to read mappings from). What it showed:
+
+- V8 without pointer compression asks the system for every 256 KiB heap
+  page by itself, each at a random address. The port had limited those
+  wishes to between 32 and 64 GiB (p24), and the console honours them:
+  mappings were seen from `0x206...` up to `0xfff03c000`.
+- At each refusal the process had 2464 to 2497 separate pieces mapped.
+  Requests of 32 MiB still succeeded at that point, so it is not a
+  plain limit on the number of mappings.
+- One thread is enough. `tests/node/heap-fill.js 1024` (fill the heap
+  with small objects up to 1 GiB) died at about 706 MiB of heap with
+  1913 MiB mapped in 3055 pieces: "MarkCompactCollector: young object
+  promotion failed".
+- With the address wishes dropped, so the console places each mapping
+  after the previous one, the same script holds 1029 MiB of heap and
+  checks it intact: 4370 pieces by calls, 58 once neighbours are
+  merged, 2242 MiB mapped, nothing refused.
+
+So a mapping that stands alone costs the process far more of its budget
+than its size. The two failures fit a charge of about 2 MiB per isolated
+piece against the 6.8 GiB window; that figure is a guess from two
+measurements, not something the probe showed.
+
+The fix is in the kit, not in V8: its `mmap` wrapper drops an address
+given without `MAP_FIXED` (`PS5_VM_KEEP_HINTS` in the environment keeps
+them, to compare). Nothing in this port needs a wish honoured: V8
+treats the address as a wish too, and where it needs an alignment it
+maps more than it needs and trims.
+
+## Node.js 24.11.1 — Worker Threads After the Three Fixes
+
+2026-12-24. The build with the lock, mimalloc and the dropped address
+wishes is the one stored on the console now. Every run below ended with
+"0 mappings refused" and the console answered before and after it.
+
+`tests/node/thread-scaling.js`, the same work in 1, 2 and 4 worker
+threads at once, time until every thread is done:
+
+| Build | 1 thread | 2 threads | 4 threads |
+|-------|----------|-----------|-----------|
+| Console's allocator | 10.4 s | 35.2 s | 85.9 s |
+| This build, three runs | 0.88, 0.93, 0.97 s | 1.14, 1.16, 1.27 s | 2.56, 1.93, 2.03 s |
+
+With `--v8-pool-size=1` the script aborted three times out of three in
+the build that still passed the address wishes on; it now passes three
+out of three.
+
+vitest, the demo package of the section above (51 tests, nine files).
+Every setting passes 51 of 51; the time is the one vitest reports:
+
+| Test threads | One thread reused (`--no-isolate`) | A fresh thread per file |
+|--------------|------------------------------------|-------------------------|
+| 1 | 1.28 s | 3.99 s |
+| 2 | 1.38 s | 2.81 s |
+| 4 | 1.67 s | 2.71 s, 2.64 s |
+
+The same package took 2.45 s with one reused thread before the
+allocator change, and did not start with two.
+
+- Sixteen idle worker threads start and stop (`workers-alive.js 16`),
+  3849 MiB mapped at the peak.
+- The two tours still pass: 18 of 18 in 1.3 to 1.4 s, 12 of 12 in 0.6 s.
+- `tests/node/memory-fill.js` writes and keeps 1, 2 and 3 GiB of
+  buffers and reads them back intact (0.9 s, 12.3 s and 26.5 s; 3466,
+  5002 and 6538 MiB mapped at the peak; measured with the build just
+  before the address wishes were dropped). Writing past the first
+  gigabyte is slow, about 11 s for the second and 15 s for the third,
+  and the resident size reported stays near 1.3 GiB. Neither is
+  explained.
+- Four threads are not four times the work done: with a fresh thread
+  per file, vitest takes a third less time with four threads than with
+  one. Part of it is the kit's lock (see the section on executable
+  memory); the rest is not separated.
+- Not measured: more than four test threads, more than sixteen worker
+  threads with this build, a package of real size.
+
+One thing seen and not explained: for about 18 minutes of that evening
+everything on the console ran 40 to 50 % slower, an unchanged probe and
+the previous Node binary included (p27's 1 MiB `mmap` went from 5.9 to
+8.0 µs). It began right after the three `memory-fill.js` runs and went
+away by itself. The console exposes no load figure to a payload, so
+what was busy is not known. Timings compared in this section were taken
+outside that window.
+
+## Smaller Facts Found on the Way
+
+- A program that faults ends with exit code 137 and no message. The kit
+  has an optional handler (`kit/src/ps5-fault.c`) that prints the
+  signal, the address and the registers. The kernel hands a handler the
+  registers 0x30 bytes further into `ucontext_t` than the SDK's header
+  says: the fault address showed up where the header puts the stack
+  pointer.
+- Reading the thread pointer the usual way (`%fs:0`) gives zero in
+  every thread, so code that tells threads apart by it sees one thread.
+- The SDK's start-up code runs the program's `.fini_array` after `main`
+  returns and before the C library's exit handlers, so a destructor
+  cannot rely on running after `atexit` functions.
+- `vm.loadavg` and `kern.cp_time` cannot be read by a payload.
 
 ## Summary
 
@@ -1129,7 +1393,11 @@ know:
     to the loader, and the port of the other end names it. That is how a
     job gets arguments
 16. Run the TypeScript 5.9 compiler under that Node, and a small
-    package's vitest tests with one test thread
+    package's vitest tests in one, two or four test threads
+17. Map about 6.8 GiB in all, reserved or used, when the console chooses
+    the addresses; write and keep at least 3 GiB of it
+18. Allocate from several threads at full speed, with an allocator of
+    its own linked in
 
 What a payload cannot do, as far as measured:
 1. Make symbolic links, hard links, named pipes or Unix sockets on a path
@@ -1142,12 +1410,18 @@ What a payload cannot do, as far as measured:
    average from the system
 5. Ask for memory at a suggested address of 2^40 or above: the call
    fails instead of falling back to another address
-6. Reserve address space as freely as on a PC: twelve V8 isolates at
-   512 MiB of code range each do not fit in one process, and next to a
-   large WebAssembly module far fewer do, for a reason not yet measured
+6. Reserve address space as freely as on a PC: everything a process
+   maps, reserved or used, comes out of about 6.8 GiB, and thousands of
+   small mappings at scattered addresses run out far sooner
 7. Create files quickly in `/data/`: a new file costs about 7 ms and a
    new directory 12 ms, so a tree of many small files unpacks at some
    130 to 290 files a second
+8. Use the console's `malloc` from several busy threads: each call gets
+   over a hundred times slower with a second thread
+9. Ask for executable memory, or load a library, from two threads at
+   once through the SDK without a lock of its own
+10. Get zeroed pages back from `madvise`: neither `MADV_DONTNEED` nor
+    `MADV_FREE` empties them
 
 What a payload has to do itself: give way. Threads are FIFO, so a busy
 thread that never sleeps keeps equal and lower threads off its CPU for as

@@ -24,7 +24,7 @@ and validated on a console (firmware 14.10). The current work is phase 7
 of the roadmap, Node.js on the console: Node 24 runs there from a
 binary stored on the console, each job with its own arguments, in a
 companion repository. It runs scripts, the TypeScript compiler and a
-small package's vitest tests (one test thread so far); no real project
+small package's vitest tests in up to four test threads; no real project
 has run on it yet. The section "Why this exists, and why it is paused"
 below was written on 2026-12-24, hours before that work began; it is
 kept as written and says why Node.js is the thing that matters.

@@ -34,7 +34,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
 | 6 | Real compute: native-speed jobs | Not started |
-| 7 | Node.js on the console | Under way: Node 24 runs on the console from a stored binary, each job with its own arguments, with crypto, HTTPS and `Intl`; the TypeScript 5.9 compiler runs, and vitest runs a small package with one test thread; more test threads and a real project still open |
+| 7 | Node.js on the console | Under way: Node 24 runs on the console from a stored binary, each job with its own arguments, with crypto, HTTPS and `Intl`; the TypeScript 5.9 compiler runs, and vitest runs a small package in up to four test threads; a real project still open |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
 console. Phases 5 and 6 are what turns a working pipeline into something
@@ -554,17 +554,37 @@ Cheapest step first; each one decides whether the next is worth doing.
    - [x] A pure-TypeScript package with its tests under vitest, in
      worker threads: 51 of 51 pass with one test thread (2.45 s inside
      vitest, 0.9 s on the PC). The bundler runs as WebAssembly.
-   - [ ] More than one test thread. Two fail to start next to the
-     bundler (V8 cannot reserve their code range), although sixteen
-     start without it. Needs a probe of what the console counts
-     against a process; an ELF job runs on five CPUs, so that is the
-     most there is to gain.
+   - [x] More than one test thread (2026-12-24). Two failed to start
+     next to the bundler; four separate things were found and fixed
+     in the port, none of them in vitest:
+     - a process has about 6.8 GiB for everything it maps, reserved or
+       used (probe 26), and every WebAssembly memory reserved its whole
+       maximum; a memory that is not shared now reserves what it starts
+       with;
+     - the SDK's way of making memory executable is not safe with
+       threads; the port's kit puts a lock around it and repeats a
+       request that was refused by mistake;
+     - the console's `malloc` gets over a hundred times slower with a
+       second thread (probe 27); the kit links mimalloc instead;
+     - V8 asked for each small heap page at a random address, and the
+       console charges a mapping that stands alone far more than its
+       size; the kit drops those address wishes.
+     vitest now passes 51 of 51 with one, two and four test threads:
+     1.28 s with one reused thread (2.45 s before), 2.7 s with four
+     fresh ones against 4.0 s with one. A heap of 1 GiB in one thread
+     and 3 GiB of buffers hold. Measures in `probes/RESULTS.md`.
+   - [ ] What four threads still lose: a third less time, not three
+     quarters. The kit's lock is part of it.
+   - Decided (24/12/2026): the executable-memory path is not reported
+     to the SDK project. The kit's lock and retry cover it, so the
+     port does not depend on a fix there.
    - [ ] Package installation without links (see step 5), and a
      package of real size.
 
 Steps 1 to 4 were probes and step 5 a library; steps 6 and the first
 part of 7 took one day more. What is left of step 7 is the unknown part:
-a Node that starts is not yet a Node that runs a test suite.
+a Node that runs a 51-test demo in four threads is not yet a Node that
+runs a real project's suite.
 
 Known in advance, not tested: the native binaries the monorepo's tools
 bring (esbuild, swc, rollup, lightningcss, oxc-resolver) are published
