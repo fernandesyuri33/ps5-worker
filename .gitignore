@@ -3,6 +3,7 @@ daemon/build/
 daemon/daemon.elf
 daemon/ps5d-host
 probes/*.elf
+probes/*.so
 mcp-server/dist/
 __pycache__/
 

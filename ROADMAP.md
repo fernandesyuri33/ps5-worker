@@ -3,11 +3,12 @@
 What is built, what is next, and what still needs a console switched on.
 Last updated 2026-12-24.
 
-**The project is paused as of 2026-12-24**, with phases 0 to 5 done and
-validated on the console and phase 6 not started. The README says why. To
-pick it up again, start at "Phase 6" and at the open questions under
-"Phase 5"; "After each console restart" has the steps to get a console
-ready.
+**Paused on 2026-12-24 with phases 0 to 5 done, and picked up again the
+same day for phase 7: finding out whether Node.js can run on the
+console.** The owner's reason: the PC that runs the agents is loud, so
+whatever work can move to the console should, and a long port is
+acceptable. Phase 6 stays not started. "After each console restart" has
+the steps to get a console ready.
 
 ## Goal
 
@@ -30,7 +31,8 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 3 | MCP server: `ps5_run`, `ps5_job`, `ps5_upload`, `ps5_download`, `ps5_status` | Done, validated against the console |
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
-| 6 | Real compute: native-speed jobs | Not started; parked with the project |
+| 6 | Real compute: native-speed jobs | Not started |
+| 7 | Node.js on the console | Investigation under way: probes 15 to 20 done, the port not started |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
 console. Phases 5 and 6 are what turns a working pipeline into something
@@ -225,6 +227,17 @@ tests after that point report "lost the daemon": redeploy with
       the console)
 - [x] Probe 14: whether a payload can change another payload's priority
       (yes, all threads at once)
+- [x] Probe 15: outbound TCP and DNS from a payload (yes)
+- [x] Probe 16: pipes, socket pairs, kqueue filters, loading a shared
+      library of our own (yes; a Unix socket bound to a path in `/data/`
+      is refused)
+- [x] Probe 17: whether a payload can create a child process with `fork`
+      (yes)
+- [x] Probes 18 and 19: `execve` of an SDK ELF in a child (refused:
+      "Exec format error"), and where programs could be executed from
+      (`/data` is not `noexec`)
+- [x] Probe 20: memory as V8 uses it (4 GiB aligned reservation and
+      writable/executable switching work; 16 GiB is refused)
 - Results: `probes/RESULTS.md`
 
 ### Phase 1 — Job daemon (`daemon/`) — done, validated on the console
@@ -369,6 +382,76 @@ first:
   comes from one with a JIT or ahead-of-time compiler.
 - **A JIT runtime (LuaJIT or a JS engine with a JIT).** RWX memory is
   confirmed (probe 2), so it is feasible; porting effort is the unknown.
+
+### Phase 7 — Node.js on the console — investigation under way
+
+Why: the work the owner wants off the PC is a TypeScript monorepo (Node
+24, pnpm, Nx, vitest, tsc), and nothing short of Node runs it. As told by
+the manager of the agents that do that work, the parts that are plain CPU
+with no database and no browser are the unit tests and the type check;
+integration tests (Postgres in Docker), the visual catalogue (Chromium)
+and the deploy (Docker, Terraform) stay on the PC whatever happens here.
+No Node.js port for the PS5 turned up in a search on 2026-12-24.
+
+Cheapest step first; each one decides whether the next is worth doing.
+
+1. [x] Outbound TCP and DNS from a payload: yes (probe 15).
+2. [x] Pipes, socket pairs, kqueue filters, loading a shared library of
+   our own: yes, except a Unix socket bound to a path in `/data/`
+   (probe 16).
+3. [ ] Starting another process from a payload. This is the step that
+   decides how much of a development workflow can run, since test runners
+   and build scripts start processes.
+   - [x] `fork`: works. The child is a copy of the payload, inherits its
+     descriptors, and its exit code comes back (probe 17, run once).
+   - [x] `execve` in the child, to become another program: refused.
+     With execute permission on the file the kernel answers "Exec format
+     error" (probe 18, second run): it does not take an SDK ELF as a
+     program. Consistent with how
+     [shsrv](https://github.com/ps5-payload-dev/shsrv) starts programs
+     (read from its source, not tried): `rfork_thread`, then `execve` of
+     a system executable, then the parent loads the ELF into the stopped
+     child with ptrace.
+   - [ ] Decide how a runtime on the console starts programs. The ways
+     left, cheapest first:
+     1. `fork` alone: a child that is a copy of the runtime and goes on
+        to run other code, never calling `execve`. Enough for Node
+        starting Node (test workers, `child_process.fork`), not for Node
+        starting a shell or git. Open: `fork` from a process with many
+        threads, which Node is.
+     2. Hand the ELF to the loader that already runs on the console, as
+        the daemon does for ELF jobs. Works today for programs built with
+        the SDK; the child is the loader's, not the runtime's, so pipes
+        to it and its exit code need the daemon's tricks.
+     3. Carry the loader's code in the runtime, as shsrv does.
+        Firmware-specific, and it acts on another process with ptrace:
+        the kind of thing that can crash the console.
+     Whatever is chosen, only programs built for the console can be
+     started: there is no shell, git or stock binary to run.
+4. [x] What V8 asks of memory (probe 20): a 4 GiB reservation aligned to
+   4 GiB works, and pages in it go between writable and executable and
+   back. A 16 GiB reservation is refused, so V8's sandbox and the large
+   guard regions for WebAssembly memories have to be off or smaller.
+5. [ ] Build libuv with the SDK and run part of its test suite.
+   - [x] libuv 1.51.0 builds as a static library with a two-line change
+     and five small stand-in functions, and a first program ran on the
+     console: loop, timers, thread pool, files, DNS and TCP work;
+     `uv_cpu_info`, `uv_exepath` and the memory totals do not (see
+     `probes/RESULTS.md`). The changed copy is not in a repository yet.
+   - [ ] Console-specific code for those three calls.
+   - [ ] Run libuv's own tests, leaving out the ones that start
+     processes until step 3 is decided.
+6. [ ] Build V8 alone (`d8`) and run a script.
+7. [ ] Node itself; then a pure-TypeScript package with its tests.
+
+Steps 1 to 4 were probes and are done. From step 5 on it is a port: days
+to weeks, with no guarantee.
+
+Known in advance, not tested: the native binaries the monorepo's tools
+bring (esbuild, swc, rollup, lightningcss, oxc-resolver) are published
+for Linux, macOS, Windows and partly FreeBSD, none for this console;
+each would have to be rebuilt with the SDK or replaced by its
+WebAssembly build where one exists.
 
 ## Related projects
 

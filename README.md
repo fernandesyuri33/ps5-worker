@@ -19,9 +19,12 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
   long job can run in the background while the agent reads its output as
   it is produced.
 
-**Status: working, and paused since 2026-12-24.** Everything described
-here is built and validated on a console (firmware 14.10). Development is
-on hold: see "Why this exists, and why it is paused" below.
+**Status: working. Paused on 2026-12-24 and picked up again the same day
+to find out whether Node.js can run on the console.** Everything
+described here is built and validated on a console (firmware 14.10). The
+Node.js work is phase 7 of the roadmap and nothing of it is usable yet;
+"Why this exists, and why it is paused" below was written at the pause
+and says why Node.js is the thing that matters.
 [ROADMAP.md](ROADMAP.md) has the phases, what works today, the design
 decisions and what would come next; [probes/RESULTS.md](probes/RESULTS.md)
 has what was measured.

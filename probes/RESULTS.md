@@ -484,6 +484,159 @@ were running then is not known. The ratios for 8 and 16 jobs are against
 that faster single job, so in absolute terms they did more work than
 before, not less.
 
+## p15_netout — Outbound Network and Name Resolution
+
+Run through the daemon, console at the home screen, on the home network.
+
+- TCP connection to a literal public address (`1.1.1.1`, ports 443 and
+  80): ✅ connected in 6 ms each
+- `getaddrinfo` for `example.com` and `registry.npmjs.org`: ✅ one IPv4
+  address each, in 29 and 19 ms. No IPv6 address came back; whether the
+  network or the console leaves it out was not looked into.
+- Plain HTTP request to `example.com`: ✅ `HTTP/1.1 200 OK`
+- TCP connection to port 443 of the npm registry: ✅ 7 ms. TLS was not
+  tried: there is no TLS library in the probe.
+- **Conclusion: a payload has outbound TCP and DNS through the libc
+  resolver.** Nothing on the console side stands between a runtime and
+  the internet.
+
+## p16_ipc — Pipes, Socket Pairs, kqueue Filters, Own Shared Library
+
+Run through the daemon. Everything acts on the probe's own process.
+
+- `pipe`, `pipe2(O_CLOEXEC | O_NONBLOCK)`, `O_NONBLOCK` with `EAGAIN` on
+  an empty read, `FD_CLOEXEC`, `dup2`, end-of-file when the write end
+  closes: ✅
+- `socketpair(AF_UNIX, SOCK_STREAM)`, both directions: ✅
+- A Unix-domain socket bound to a path: ❌ `bind` to
+  `/data/ps5-worker/p16.sock` gives `EOPNOTSUPP` (errno 45). Only that
+  one path was tried, so it may be the filesystem of `/data/` and not
+  Unix sockets as such.
+- kqueue: `EVFILT_READ` and `EVFILT_WRITE` on a pipe, `EVFILT_USER`
+  (register, trigger, receive), `EVFILT_TIMER` (50 ms), `EVFILT_VNODE`
+  (fires on a write to a watched file): ✅ `EVFILT_SIGNAL` registers; no
+  signal was raised.
+- A shared library built with the SDK (`probes/lib_p16.so`), uploaded to
+  `/data/ps5-worker/` and loaded with `dlopen` by its path: ✅ `dlsym`
+  finds its functions, and they run, including one that calls the C
+  library (`strlen`) and one that calls the kernel library (`getpid`).
+  `dlclose` fails with `error_code=0xffffffff`; the library stays loaded
+  until the process ends.
+- **Conclusion: what an event loop such as libuv uses inside one process
+  is there, and so is run-time loading of a library of our own, which is
+  what a Node.js native addon is.** Open: Unix sockets at a path, and
+  everything about starting another process.
+
+## p17_fork — Creating a Child Process
+
+Run through the daemon, once, with the owner's go-ahead. The console
+answered before and after, and a script job ran normally afterwards.
+
+- `fork()` in a payload: ✅ it returned a child pid (202, the parent was
+  201).
+- The child ran: it wrote its own pid to a pipe it had inherited (202,
+  the same number the parent got) and left with `_exit(7)`.
+- The parent saw the pipe close and `waitpid` reported exit code 7.
+- **Conclusion: a payload can create a child process that is a copy of
+  itself, pass it descriptors and collect its exit code.** Not tried:
+  `execve` in the child, which is what turns a copy into another program
+  and is not expected to work for our ELFs (see ROADMAP.md, phase 7);
+  `fork` from a process with several threads; more than one child.
+
+## p18_exec, p19_mounts — A Child Becoming Another Program
+
+Probe 18 run through the daemon, once, with the owner's go-ahead. The
+console answered before and after, and a script job ran normally
+afterwards.
+
+- One `fork`, then in the child `execve` of `job_exit7.elf`, built with
+  the SDK and uploaded to `/data/ps5-worker/`: ❌ `EACCES` (errno 13).
+  The child then left with the code that means "execve failed", and the
+  parent collected it.
+- **The run does not settle the question.** Probe 19 (read-only) shows
+  the file had mode 644: an upload through the daemon gives no execute
+  permission, and a FreeBSD kernel refuses such a file with exactly this
+  error, for root too. So the refusal has an ordinary explanation, and
+  what the console does with an executable SDK ELF is still unknown.
+- Probe 19 also shows that `/data` is not mounted `noexec`: it is `nullfs`
+  over `/user/data`, flags 0x1000. Of 1100 mount points, 1083 are under
+  `/mnt/sandbox/`, of which 638 are `noexec`; none of the other 17 is.
+- Second run, with the owner's go-ahead, once, the probe now setting
+  mode 755 on the file first: ❌ `ENOEXEC`, "Exec format error" (errno 8).
+  The child left with the "execve failed" code, the parent collected it,
+  and the console answered before and after.
+- **Conclusion: the kernel does not take an ELF built with the SDK as a
+  program for `execve`.** A payload can make a copy of itself with
+  `fork`, but turning a process into another program needs what the ELF
+  loader does. ROADMAP.md, phase 7, lists the ways around it.
+
+## p20_vmem — Memory the Way a JIT Engine Uses It
+
+Run through the daemon, once, with the owner's go-ahead. About thirty
+system calls on the probe's own process. The console answered before and
+after, and a script job ran normally afterwards.
+
+- Reserving address space with no access (`PROT_NONE`): 1 GiB ✅, 4 GiB
+  ✅, 16 GiB ❌ `ENOMEM`. Larger sizes were not tried, and neither was
+  anything between 4 and 16 GiB, nor two reservations held at once.
+- 4 GiB aligned to 4 GiB with `MAP_ALIGNED(32)`: ✅ at `0x300000000`.
+- Inside a 4 GiB reservation, `mprotect` on a part of it: no access to
+  read-write ✅ (1 MiB written), read-write to read-execute ✅ (the code
+  ran), back to read-write and to read-execute again ✅ (the changed code
+  ran), read-write-execute at once ✅.
+- `mprotect` on 4 KiB, a quarter of a page: accepted. What range it
+  changed was not checked.
+- Giving memory back: `madvise(MADV_FREE)` ✅, `mprotect` to no access
+  ✅, fresh no-access pages mapped over the range with `MAP_FIXED` ✅.
+- `sceKernelAvailableFlexibleMemorySize` read 8164 MiB at every point:
+  with 4 GiB reserved, with 1 MiB in use, and after giving it back. So
+  that figure says nothing about what a reservation costs, and it did not
+  move for 1 MiB of use either.
+- **Conclusion: a 4 GiB aligned reservation with pages switched between
+  writable and executable works, which is the shape of V8's heap cage
+  and code space. A reservation of 16 GiB does not, so anything in an
+  engine that wants tens of gigabytes of address space (V8's sandbox,
+  the guard regions it puts around WebAssembly memories) has to be
+  switched off or made smaller.** Which V8 settings that means was not
+  looked up yet.
+
+## libuv 1.51.0 — First Build and a First Program
+
+libuv is the event loop Node.js is built on. Version 1.51.0 was built
+with the SDK on the PC and one program linked against it ran once on the
+console. The copy of libuv with the changes and the program are not in
+this repository yet.
+
+Building:
+
+- Configured with `prospero-cmake` as a static library. 35 of 36 files
+  compiled unchanged.
+- `src/unix/thread.c` did not: it calls `pthread_setname_np` and
+  `pthread_getname_np`, and the SDK's header has the older names. Fixed
+  by taking the branch libuv already has for OpenBSD (two lines).
+- Linking a program failed on five functions the SDK does not have:
+  `accept4`, `dup3`, `pthread_get_name_np`, `setproctitle`, `ttyname_r`.
+  Small stand-ins were written: the first two with `accept`/`dup2` and
+  `fcntl`, the other three doing nothing.
+
+Run on the console (one program, once):
+
+- Event loop on kqueue, repeating timer (3 ticks 100 ms apart) ✅
+- Thread pool work item ✅
+- File open, write, read, close, unlink in `/data/ps5-worker/` ✅
+- `uv_getaddrinfo` on `example.com` ✅, then `uv_tcp_connect` to it ✅
+- `uv_available_parallelism`: 16 ✅
+- `uv_cpu_info` ❌ "no such file or directory"
+- `uv_exepath` ❌ "no such file or directory"
+- `uv_get_total_memory`, `uv_get_free_memory`: both 0 ❌
+- `uv_cwd`: `/`
+- **Conclusion: the core of libuv (loop, timers, thread pool, files,
+  DNS, TCP) works on the console with small changes. Three calls that
+  ask the system about itself do not and need console-specific code;
+  Node uses them for `os.cpus()`, `process.execPath` and
+  `os.totalmem()`.** Not tried: libuv's own test suite, pipes, child
+  processes, signals, UDP, file watching, TTY.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to
@@ -497,6 +650,13 @@ know:
 6. See, signal, kill and watch the other payload processes
 7. Lower or raise a thread's priority within the FIFO class it starts in,
    and that of every thread of another payload at once
+8. Open outbound TCP connections to the internet and resolve names
+9. Use pipes, socket pairs and the kqueue filters an event loop needs
+10. Load a shared library of its own from `/data/` at run time
+11. Create a child process with `fork` and collect its exit code; the
+    child cannot become another program with `execve`
+12. Reserve 4 GiB of address space, aligned, and switch pages in it
+    between writable and executable; a 16 GiB reservation is refused
 
 What a payload has to do itself: give way. Threads are FIFO, so a busy
 thread that never sleeps keeps equal and lower threads off its CPU for as
