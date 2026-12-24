@@ -75,7 +75,10 @@ export interface DaemonStatus {
 export class DaemonError extends Error {}
 
 /** The daemon could not be reached, or the connection broke. */
-export class ConnectionError extends Error {}
+export class ConnectionError extends Error {
+  /** The console answered and nothing listens on the port: no request was sent. */
+  refused = false;
+}
 
 /**
  * Send one request on a fresh connection and return the reply.
@@ -154,7 +157,9 @@ function request(
           : err.code === "EHOSTUNREACH" || err.code === "ENETUNREACH" || err.code === "ETIMEDOUT"
             ? " Is the console switched on and on the network?"
             : "";
-      finish(new ConnectionError(`connection to the PS5 daemon at ${where} failed: ${err.message}.${hint}`));
+      const failed = new ConnectionError(`connection to the PS5 daemon at ${where} failed: ${err.message}.${hint}`);
+      failed.refused = err.code === "ECONNREFUSED";
+      finish(failed);
     });
 
     socket.on("close", () => {
@@ -228,4 +233,46 @@ export async function download(ep: Endpoint, remotePath: string): Promise<Buffer
   const pathLen = Buffer.alloc(2);
   pathLen.writeUInt16BE(path.length, 0);
   return expect(await request(ep, MSG.DOWNLOAD, [pathLen, path], TRANSFER_TIMEOUT_MS), MSG.FILE);
+}
+
+/**
+ * Send an ELF straight to the console's ELF loader, which starts it, and
+ * return what came back on the connection in the first moments. This is what
+ * `make deploy` does. Rejects with a ConnectionError (`refused` set when
+ * nothing listens there).
+ */
+export function sendToLoader(ep: Endpoint, elf: Buffer, listenMs = 1_000): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const where = `${ep.host}:${ep.port}`;
+    const socket = net.connect({ host: ep.host, port: ep.port });
+    const chunks: Buffer[] = [];
+    let settled = false;
+    const finish = (err: Error | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      if (err) reject(err);
+      else resolve(Buffer.concat(chunks).toString("utf8"));
+    };
+    let timer = setTimeout(
+      () => finish(new ConnectionError(`the ELF loader at ${where} did not answer in ${CONNECT_TIMEOUT_MS / 1000} s`)),
+      CONNECT_TIMEOUT_MS,
+    );
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      // The program's output comes back on this connection for as long as
+      // it keeps its stdout; a daemon keeps it, so do not wait for the end.
+      socket.end(elf, () => {
+        timer = setTimeout(() => finish(null), listenMs);
+      });
+    });
+    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("error", (err: NodeJS.ErrnoException) => {
+      const failed = new ConnectionError(`connection to the ELF loader at ${where} failed: ${err.message}`);
+      failed.refused = err.code === "ECONNREFUSED";
+      finish(failed);
+    });
+    socket.on("close", () => finish(null));
+  });
 }

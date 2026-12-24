@@ -23,7 +23,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 2 | JavaScript jobs (QuickJS inside the daemon) | Done, validated on the console |
 | 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_download`, `ps5_status` | Done, validated against the console |
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
-| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** File download and ELF job control done; autostart is next |
+| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **In progress.** File download, ELF job control and automatic start done |
 | 6 | Real compute: native-speed jobs | Not started |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
@@ -169,6 +169,20 @@ tests after that point report "lost the daemon": redeploy with
    again. Ten seconds after it starts, a daemon also kills any other
    process named `ps5d.elf`: an instance that lost its socket cannot be
    asked to shut down over TCP.
+11. **The MCP server starts the daemon when it is missing.** The daemon
+   does not survive a restart of the console, and nothing on this console
+   starts payloads by itself: no autoload list in `/data/` or on a USB
+   drive, and the payloads that run from boot arrive one by one over
+   minutes, which points to something outside sending them (probe 13).
+   So the start is done from the PC: when the console refuses the
+   daemon's port, the server sends `daemon/daemon.elf` to the ELF loader,
+   as `make deploy` does, waits for the daemon to answer and repeats the
+   call, adding a note to the result. A refused call never reached a
+   daemon, so repeating it cannot run a job twice; calls that find the
+   daemon missing at the same moment share one deploy. The jailbreak and
+   its ELF loader still have to be started by whatever starts them today.
+   `PS5_AUTO_DEPLOY=0` switches it off. It also covers a daemon whose
+   listening socket died for good (decision 10).
 
 ## Phases
 
@@ -181,6 +195,9 @@ tests after that point report "lost the daemon": redeploy with
       which affinity changes the console allows
 - [x] Probes 10 and 11: how threads are scheduled, and what a thread gets
       at each priority
+- [x] Probe 12: whether a payload can see another process's sockets (no)
+- [x] Probe 13: what starts the payloads that run from boot (nothing on
+      the console)
 - Results: `probes/RESULTS.md`
 
 ### Phase 1 — Job daemon (`daemon/`) — done, validated on the console
@@ -209,7 +226,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] TCP client for the wire protocol (`src/protocol.ts`)
 - [x] Tools: `ps5_run` (JS source or local ELF), `ps5_upload`, `ps5_status`,
       and since 0.5.0 `ps5_download`
-- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 22 tests)
+- [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 25 tests)
 - [x] Registration for Claude Code (`.mcp.json`)
 
 ### Phase 4 — Console validation — done
@@ -242,17 +259,19 @@ In suggested order:
    on the console: one more message type, one more tool. A download
    carries one whole file of up to 512 MiB; without a local path the tool
    returns the content as text, for UTF-8 files of up to 256 KiB. Not
-   there: directories, listing, and parts of a file (a script can list
-   and split).
+   there: directories, listing, and parts of a file. A script can split a
+   file into parts; nothing lists a directory yet (item 5).
 2. **Control ELF jobs: kill on timeout, report the exit code.** Done in
    daemon 0.4.0 and validated on the console (decision 1): exit codes,
    128 + signal for a job ended by a signal, kill on timeout and when the
    client disconnects. Left open: being sure that a new child of the
    loader is the daemon's own job when someone else uses the loader
    directly at the same moment (decision 1 says what that takes).
-3. **Start the daemon automatically.** Today it is sent by hand after each
-   jailbreak. Depends on what the jailbreak offers for autoload; to be
-   looked at with the console on.
+3. **Start the daemon automatically.** Done from the PC side in MCP server
+   0.5.1 (decision 11): a tool call that finds no daemon sends it to the
+   ELF loader and carries on. Starting it on the console itself, with no
+   PC involved, would need a list of payloads to start, and this console
+   has none (probe 13).
 4. **Streaming output for long jobs.** Today output arrives when the job
    ends, so a long job looks dead until it finishes.
 5. **More script API**, only if agents ask for it: directory listing,

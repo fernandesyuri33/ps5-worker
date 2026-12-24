@@ -307,6 +307,26 @@ Speed, measured once with the 8 MiB file over the home network: upload
 9 MiB/s, download 6 MiB/s. Whether the network or the console's disk sets
 that was not looked into.
 
+## p13_autoload — What Starts the Payloads That Run From Boot
+
+Run through the daemon, console up for three and a half hours.
+
+- The ELF loader started 109 s after boot. Four more payloads followed 197,
+  218, 264 and 340 s after boot: one at a time, at uneven intervals.
+- `/data/` holds no list of payloads to start, and no directory of
+  payloads. No USB drive was mounted.
+- `kern.proc.pathname`: ❌ `ENOENT` for every payload, so a process does
+  not say which file it was started from.
+- **Conclusion: nothing on the console starts payloads; they are sent from
+  outside after the jailbreak.** There is nothing for the daemon to be
+  added to, so its start is automated from the PC (ROADMAP.md,
+  decision 11).
+
+With MCP server 0.5.1, after shutting the daemon down on the console: three
+tool calls sent at once (one status, two script jobs) all succeeded in
+under a second, each with the note that the daemon had been sent and
+started; the console then had one daemon, and the next call took 11 ms.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to

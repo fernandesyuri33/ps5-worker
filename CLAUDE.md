@@ -53,10 +53,11 @@ on 9078.
 - Every change in daemon behaviour gets a check in `daemon/test_host.py`.
   Behaviour that only the console can show gets a case in
   `daemon/test_console.py`.
-- The console is not always switched on, and the daemon has to be deployed
-  again after each restart. Check that it is reachable before planning work
-  that needs it, and keep console-only checks behind `make console-test` so
-  they run in one go.
+- The console is not always switched on, and the daemon does not survive a
+  restart: the MCP server deploys it again when a tool call finds it
+  missing, `ps5ctl.py` does not. Check that the console is reachable
+  before planning work that needs it, and keep console-only checks behind
+  `make console-test` so they run in one go.
 - When a probe or a console test settles a question about the console,
   record it in `probes/RESULTS.md`.
 - Update `ROADMAP.md` when the state of a phase changes or a design

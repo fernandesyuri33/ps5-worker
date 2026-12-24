@@ -70,7 +70,7 @@ cp .env.example .env        # then edit PS5_HOST
 # 3. Build the daemon and send it to the console
 cd daemon
 make
-make deploy
+make deploy                 # optional: the MCP server does this when needed
 
 # 4. Talk to it
 ./ps5ctl.py status
@@ -85,6 +85,12 @@ Then register the MCP server with your agent host: it is a stdio server,
 `node mcp-server/dist/index.js`. For Claude Code sessions started in this
 repository, `.mcp.json` already does it. Details are under "Registering the
 MCP server" in the roadmap.
+
+The daemon does not survive a restart of the console. When a tool call
+finds the console's ELF loader running but no daemon, the MCP server sends
+`daemon/daemon.elf` to the loader itself and carries on, so the console
+only needs its jailbreak started. Set `PS5_AUTO_DEPLOY=0` to switch that
+off.
 
 ## Tests
 

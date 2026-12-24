@@ -7,8 +7,11 @@
  * It talks to the job daemon on the console (see daemon/) over TCP.
  *
  * Configuration:
- *   PS5_HOST   console address   (required)
- *   PS5D_PORT  daemon port       (default 9078)
+ *   PS5_HOST         console address                         (required)
+ *   PS5D_PORT        daemon port                             (default 9078)
+ *   PS5_PORT         port of the console's ELF loader        (default 9021)
+ *   PS5D_ELF         daemon build to send to the console     (default ../daemon/daemon.elf)
+ *   PS5_AUTO_DEPLOY  0: never send the daemon to the console (default 1)
  * Both are read from the environment or, failing that, from the .env file at
  * the repository root (see .env.example). The console's address is local
  * configuration and is never hard-coded.
@@ -22,7 +25,17 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
-import { type Endpoint, type JobResult, download, getStatus, runElf, runScript, upload } from "./protocol.js";
+import {
+  ConnectionError,
+  type Endpoint,
+  type JobResult,
+  download,
+  getStatus,
+  runElf,
+  runScript,
+  sendToLoader,
+  upload,
+} from "./protocol.js";
 
 try {
   // Variables already in the environment win over the file.
@@ -40,6 +53,67 @@ function endpoint(): Endpoint {
     );
   }
   return { host, port: Number(process.env.PS5D_PORT || 9078) };
+}
+
+/**
+ * The daemon does not survive a restart of the console, and nothing on the
+ * console starts it. So when the console answers but the daemon's port does
+ * not, send the daemon to the ELF loader, as `make deploy` does, and carry
+ * on. Calls that find the daemon missing at the same moment share one
+ * deploy.
+ */
+const DEPLOY_WAIT_MS = 15_000;
+let deploying: Promise<string> | null = null;
+
+async function deployDaemon(ep: Endpoint): Promise<string> {
+  const elfPath = process.env.PS5D_ELF || fileURLToPath(new URL("../../daemon/daemon.elf", import.meta.url));
+  const loader = { host: ep.host, port: Number(process.env.PS5_PORT || 9021) };
+  const missing = `The daemon is not running on the console (nothing listens on ${ep.host}:${ep.port})`;
+
+  const elf = await readFile(elfPath).catch(() => {
+    throw new Error(
+      `${missing}, and there is no daemon build to send: ${elfPath} does not exist. Build it (cd daemon && make) or set PS5D_ELF.`,
+    );
+  });
+  const said = await sendToLoader(loader, elf).catch((err: Error) => {
+    throw new Error(
+      err instanceof ConnectionError && err.refused
+        ? `${missing}, and neither is the ELF loader on port ${loader.port}. The console is on, but the jailbreak with its ELF loader has to be started before the PS5 can take jobs.`
+        : `${missing}, and sending it failed: ${err.message}`,
+    );
+  });
+  for (const deadline = Date.now() + DEPLOY_WAIT_MS; ; ) {
+    try {
+      const st = await getStatus(ep);
+      return `note: the daemon was not running on the console, so ps5d ${st.version} was sent to its ELF loader and started.`;
+    } catch (err) {
+      if (!(err instanceof ConnectionError) || Date.now() >= deadline) {
+        throw new Error(
+          `${missing}. It was sent to the ELF loader on port ${loader.port} but did not start within ${DEPLOY_WAIT_MS / 1000} s.` +
+            (said.trim() ? ` The loader answered: ${said.trim().slice(0, 500)}` : ""),
+        );
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+}
+
+/**
+ * Run `body` against the daemon, starting the daemon first if it is not
+ * there. A request that was refused never reached a daemon, so sending it
+ * again cannot run a job twice.
+ */
+async function withDaemon(body: (ep: Endpoint) => Promise<ToolResult>): Promise<ToolResult> {
+  const ep = endpoint();
+  try {
+    return await body(ep);
+  } catch (err) {
+    if (!(err instanceof ConnectionError && err.refused) || process.env.PS5_AUTO_DEPLOY === "0") throw err;
+  }
+  deploying ??= deployDaemon(ep).finally(() => (deploying = null));
+  const note = await deploying;
+  const res = await body(ep);
+  return { ...res, content: [...res.content, { type: "text", text: "\n" + note }] };
 }
 
 const DEFAULT_TIMEOUT_S = 60;
@@ -84,7 +158,7 @@ function formatJob(result: JobResult, timeoutS: number): string {
 const gib = (bytes: number | null) => (bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(2)} GiB`);
 const orUnknown = (v: number | null, unit: string) => (v === null ? "unknown" : `${v}${unit}`);
 
-const server = new McpServer({ name: "ps5-worker", version: "0.5.0" });
+const server = new McpServer({ name: "ps5-worker", version: "0.5.1" });
 
 server.registerTool(
   "ps5_run",
@@ -142,12 +216,14 @@ server.registerTool(
       const timeoutMs = Math.round(timeoutS * 1000);
 
       if (script !== undefined) {
-        return text(formatJob(await runScript(endpoint(), script, timeoutMs, memory_mb ?? 0), timeoutS));
+        return withDaemon(async (ep) =>
+          text(formatJob(await runScript(ep, script, timeoutMs, memory_mb ?? 0), timeoutS)),
+        );
       }
       const elf = await readFile(elf_path!).catch((err: Error) => {
         throw new Error(`cannot read ${elf_path}: ${err.message}`);
       });
-      return text(formatJob(await runElf(endpoint(), elf, timeoutMs), timeoutS));
+      return withDaemon(async (ep) => text(formatJob(await runElf(ep, elf, timeoutMs), timeoutS)));
     }),
 );
 
@@ -178,7 +254,7 @@ server.registerTool(
           : await readFile(local_path!).catch((err: Error) => {
               throw new Error(`cannot read ${local_path}: ${err.message}`);
             });
-      return text(await upload(endpoint(), remote_path, data));
+      return withDaemon(async (ep) => text(await upload(ep, remote_path, data)));
     }),
 );
 
@@ -198,30 +274,32 @@ server.registerTool(
     },
   },
   ({ remote_path, local_path }) =>
-    guarded(async () => {
-      const data = await download(endpoint(), remote_path);
-      if (local_path !== undefined) {
-        try {
-          await mkdir(path.dirname(path.resolve(local_path)), { recursive: true });
-          await writeFile(local_path, data);
-        } catch (err) {
-          throw new Error(`cannot write ${local_path}: ${(err as Error).message}`);
+    guarded(() =>
+      withDaemon(async (ep) => {
+        const data = await download(ep, remote_path);
+        if (local_path !== undefined) {
+          try {
+            await mkdir(path.dirname(path.resolve(local_path)), { recursive: true });
+            await writeFile(local_path, data);
+          } catch (err) {
+            throw new Error(`cannot write ${local_path}: ${(err as Error).message}`);
+          }
+          return text(`saved ${data.length} bytes to ${local_path}`);
         }
-        return text(`saved ${data.length} bytes to ${local_path}`);
-      }
-      if (data.length > MAX_INLINE_BYTES) {
-        return failure(
-          `${remote_path} has ${data.length} bytes, too many to return as text. Give \`local_path\` to save it on this PC.`,
-        );
-      }
-      try {
-        return text(new TextDecoder("utf-8", { fatal: true }).decode(data));
-      } catch {
-        return failure(
-          `${remote_path} (${data.length} bytes) is not UTF-8 text. Give \`local_path\` to save it on this PC.`,
-        );
-      }
-    }),
+        if (data.length > MAX_INLINE_BYTES) {
+          return failure(
+            `${remote_path} has ${data.length} bytes, too many to return as text. Give \`local_path\` to save it on this PC.`,
+          );
+        }
+        try {
+          return text(new TextDecoder("utf-8", { fatal: true }).decode(data));
+        } catch {
+          return failure(
+            `${remote_path} (${data.length} bytes) is not UTF-8 text. Give \`local_path\` to save it on this PC.`,
+          );
+        }
+      }),
+    ),
 );
 
 server.registerTool(
@@ -230,29 +308,31 @@ server.registerTool(
     title: "PS5 status",
     description:
       "Report whether the PS5 worker is reachable, its temperatures, free memory and how many jobs are running. " +
-      "Use it to check the console is available before sending work.",
+      "Use it to check the console is available before sending work. " +
+      "If the console is on with its ELF loader running but the worker's daemon is not, this and the other tools start the daemon first and say so.",
     inputSchema: {},
   },
   () =>
-    guarded(async () => {
-      const ep = endpoint();
-      const st = await getStatus(ep);
-      return text(
-        [
-          `daemon: ps5d ${st.version} at ${ep.host}:${ep.port}, up ${st.uptime_s} s`,
-          `script engine: QuickJS ${st.quickjs}`,
-          `cpu: ${orUnknown(st.ncpu, " threads")} (${orUnknown(st.ncpu_usable, "")} usable by jobs), ${orUnknown(st.cpu_freq_mhz, " MHz")}`,
-          ...(st.fast_slots === null
-            ? []
-            : [
-                `full-speed job slots: ${st.fast_slots} (${st.fast_slots_busy ?? 0} busy); script jobs beyond that run on whatever core is free, often a slower one`,
-              ]),
-          `temperature: cpu ${orUnknown(st.cpu_temp_c, " °C")}, soc ${orUnknown(st.soc_temp_c, " °C")}`,
-          `memory available to jobs: ${gib(st.mem_free)} of ${gib(st.mem_total)}`,
-          `jobs: ${st.jobs_active} running, ${st.jobs_total} since the daemon started`,
-        ].join("\n"),
-      );
-    }),
+    guarded(() =>
+      withDaemon(async (ep) => {
+        const st = await getStatus(ep);
+        return text(
+          [
+            `daemon: ps5d ${st.version} at ${ep.host}:${ep.port}, up ${st.uptime_s} s`,
+            `script engine: QuickJS ${st.quickjs}`,
+            `cpu: ${orUnknown(st.ncpu, " threads")} (${orUnknown(st.ncpu_usable, "")} usable by jobs), ${orUnknown(st.cpu_freq_mhz, " MHz")}`,
+            ...(st.fast_slots === null
+              ? []
+              : [
+                  `full-speed job slots: ${st.fast_slots} (${st.fast_slots_busy ?? 0} busy); script jobs beyond that run on whatever core is free, often a slower one`,
+                ]),
+            `temperature: cpu ${orUnknown(st.cpu_temp_c, " °C")}, soc ${orUnknown(st.soc_temp_c, " °C")}`,
+            `memory available to jobs: ${gib(st.mem_free)} of ${gib(st.mem_total)}`,
+            `jobs: ${st.jobs_active} running, ${st.jobs_total} since the daemon started`,
+          ].join("\n"),
+        );
+      }),
+    ),
 );
 
 await server.connect(new StdioServerTransport());

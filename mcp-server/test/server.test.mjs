@@ -41,13 +41,15 @@ function startLoader() {
   });
 }
 
-async function connectClient(port) {
+async function connectClient(port, env = {}) {
   const c = new Client({ name: "test", version: "0" });
   await c.connect(
     new StdioClientTransport({
       command: process.execPath,
       args: [serverJs],
-      env: { ...process.env, PS5_HOST: "127.0.0.1", PS5D_PORT: String(port) },
+      // PS5_PORT: a port where nothing listens, so that no test ever sends
+      // anything to a real ELF loader.
+      env: { ...process.env, PS5_HOST: "127.0.0.1", PS5D_PORT: String(port), PS5_PORT: "19122", ...env },
     }),
   );
   return c;
@@ -247,8 +249,20 @@ test("jobs sent in parallel all complete", async () => {
   runs.forEach((res, i) => assert.equal(res.text, `exit code: 0\n--- output ---\n${i}\n`));
 });
 
-test("an unreachable daemon gives an actionable error", async () => {
+test("with no daemon and no ELF loader, the error says what to start", async () => {
   const lonely = await connectClient(19179);
+  try {
+    const res = await call("ps5_status", {}, lonely);
+    assert.equal(res.isError, true);
+    assert.match(res.text, /The daemon is not running on the console \(nothing listens on 127\.0\.0\.1:19179\)/);
+    assert.match(res.text, /neither is the ELF loader on port 19122.*jailbreak/);
+  } finally {
+    await lonely.close();
+  }
+});
+
+test("with automatic deploy switched off, the error says how to deploy", async () => {
+  const lonely = await connectClient(19179, { PS5_AUTO_DEPLOY: "0" });
   try {
     const res = await call("ps5_status", {}, lonely);
     assert.equal(res.isError, true);
@@ -256,5 +270,70 @@ test("an unreachable daemon gives an actionable error", async () => {
     assert.match(res.text, /make deploy/);
   } finally {
     await lonely.close();
+  }
+});
+
+test("with no daemon build to send, the error says how to build one", async () => {
+  const lonely = await connectClient(19179, { PS5D_ELF: tmp + "/no-such.elf" });
+  try {
+    const res = await call("ps5_status", {}, lonely);
+    assert.equal(res.isError, true);
+    assert.match(res.text, /no daemon build to send: .*no-such\.elf does not exist\. Build it/);
+  } finally {
+    await lonely.close();
+  }
+});
+
+test("a missing daemon is sent to the ELF loader once, and the calls then go through", async () => {
+  // A stand-in loader that "runs" the one ELF it knows by starting the
+  // native daemon on the port the server expects it on.
+  const fakeElf = Buffer.from("\x7fELF this stands for daemon.elf");
+  const elfPath = tmp + "/daemon.elf";
+  writeFileSync(elfPath, fakeElf);
+  const root2 = tmp + "/root2/";
+  mkdirSync(root2);
+  let started = null;
+  const received = [];
+  const srv = net.createServer({ allowHalfOpen: true }, (conn) => {
+    const chunks = [];
+    conn.on("data", (chunk) => chunks.push(chunk));
+    conn.on("end", () => {
+      received.push(Buffer.concat(chunks));
+      if (!started && received.at(-1).equals(fakeElf)) {
+        started = spawn(daemonBin, [], {
+          env: { ...process.env, PS5D_PORT: "19180", PS5D_LOADER_PORT: String(LPORT), PS5D_ROOT: root2 },
+          stdio: "ignore",
+        });
+      }
+      conn.write("started\n"); // and, like a daemon, keep the connection
+    });
+    conn.on("error", () => {});
+  });
+  await new Promise((resolve) => srv.listen(19123, "127.0.0.1", resolve));
+  const c = await connectClient(19180, { PS5_PORT: "19123", PS5D_ELF: elfPath });
+  try {
+    const runs = await Promise.all(
+      Array.from({ length: 4 }, (_, i) => call("ps5_run", { script: `print(${i} * 2)` }, c)),
+    );
+    runs.forEach((res, i) => {
+      assert.equal(res.isError, false, res.text);
+      assert.equal(
+        res.text,
+        `exit code: 0\n--- output ---\n${i * 2}\n\n` +
+          "note: the daemon was not running on the console, so ps5d " +
+          res.text.match(/ps5d (\d+\.\d+\.\d+)/)?.[1] +
+          " was sent to its ELF loader and started.",
+      );
+    });
+    assert.equal(received.length, 1, "the daemon was sent more than once");
+
+    const later = await call("ps5_status", {}, c);
+    assert.equal(later.isError, false);
+    assert.doesNotMatch(later.text, /note:/);
+    assert.equal(received.length, 1);
+  } finally {
+    await c.close();
+    started?.kill();
+    srv.close();
   }
 });
