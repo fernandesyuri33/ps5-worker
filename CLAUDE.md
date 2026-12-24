@@ -1,0 +1,71 @@
+# ps5-worker
+
+A remote job runner: a TCP daemon in C that runs on a jailbroken PS5
+(`daemon/`) and an MCP server in TypeScript that runs on the PC
+(`mcp-server/`). Agents call the MCP tools; the server sends jobs to the
+daemon; the daemon runs them and returns the output.
+
+Read `README.md` for the overview and `ROADMAP.md` before starting work: it
+has the state of each phase, the design decisions and their reasons, and
+what is pending.
+
+## Layout
+
+- `daemon/` — `main.c` (server, ELF jobs, upload, status), `script.c`
+  (JavaScript jobs, embedded QuickJS), `protocol.h` (wire protocol),
+  `ps5ctl.py` (CLI client), `test_host.py`, `test_console.py`
+- `mcp-server/` — `src/protocol.ts` (protocol client), `src/index.ts`
+  (tools), `test/`
+- `probes/` — payloads that check what the console allows; findings go in
+  `probes/RESULTS.md`
+- `vendor/quickjs/` — unmodified upstream QuickJS-ng; do not edit it
+- `vendor/sdk-dl/` — ps5-payload-sdk, downloaded by `scripts/fetch-sdk.sh`,
+  not in git
+
+## Commands
+
+- SDK, once: `scripts/fetch-sdk.sh`
+- Daemon for the PS5: `cd daemon && make`
+- Daemon for the PC: `cd daemon && make host`
+- Daemon tests on the PC: `cd daemon && make test`
+- MCP server: `cd mcp-server && npm install && npm run build`
+- MCP server tests: `cd mcp-server && npm test` (needs `make host` first)
+- Deploy to the console: `cd daemon && make deploy`
+- Tests that need the console: `cd daemon && make console-test`
+
+## Configuration
+
+The console's address is local configuration. It lives in `.env` at the
+repository root (not committed; `.env.example` is the template) or in the
+`PS5_HOST` environment variable. Never hard-code an address in source,
+tests or documentation. The ELF loader listens on port 9021 and the daemon
+on 9078.
+
+## Conventions
+
+- `daemon/protocol.h` is the specification of the wire protocol. A protocol
+  change is made there first, then in `daemon/main.c`,
+  `mcp-server/src/protocol.ts` and `daemon/ps5ctl.py`.
+- The daemon builds for the PS5 and for the PC from the same source. Keep
+  console-only code under `#ifdef __PROSPERO__` so the PC build and its
+  tests keep covering everything else.
+- Every change in daemon behaviour gets a check in `daemon/test_host.py`.
+  Behaviour that only the console can show gets a case in
+  `daemon/test_console.py`.
+- The console is not always switched on, and the daemon has to be deployed
+  again after each restart. Check that it is reachable before planning work
+  that needs it, and keep console-only checks behind `make console-test` so
+  they run in one go.
+- When a probe or a console test settles a question about the console,
+  record it in `probes/RESULTS.md`.
+- Update `ROADMAP.md` when the state of a phase changes or a design
+  decision is made.
+- New source files start with the SPDX header used by the existing ones
+  (`GPL-3.0-or-later`).
+- Code, comments and documentation are in English.
+
+## Scope
+
+This project builds on a console that is already jailbroken. It does not
+include exploits or jailbreak development, and nothing related to piracy
+(game dumps, package installers, license bypasses) belongs here.

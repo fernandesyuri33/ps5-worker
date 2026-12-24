@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Yuri Fernandes
+
+// End-to-end test on the PC: MCP client -> this server -> native daemon.
+// Needs the native daemon build: (cd ../daemon && make host)
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const daemonBin = path.join(here, "../../daemon/ps5d-host");
+const serverJs = path.join(here, "../dist/index.js");
+const DPORT = 19178;
+const LPORT = 19121;
+
+const tmp = mkdtempSync(path.join(tmpdir(), "ps5-mcp-test-"));
+const root = tmp + "/root/";
+mkdirSync(root);
+
+let loader, daemon, client;
+
+/** Stand-in for the console's ELF loader: reports how many bytes it was sent. */
+function startLoader() {
+  return new Promise((resolve) => {
+    const srv = net.createServer({ allowHalfOpen: true }, (conn) => {
+      let n = 0;
+      conn.on("data", (chunk) => (n += chunk.length));
+      conn.on("end", () => conn.end(`loader got ${n} bytes\n`));
+      conn.on("error", () => {});
+    });
+    srv.listen(LPORT, "127.0.0.1", () => resolve(srv));
+  });
+}
+
+async function connectClient(port) {
+  const c = new Client({ name: "test", version: "0" });
+  await c.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [serverJs],
+      env: { ...process.env, PS5_HOST: "127.0.0.1", PS5D_PORT: String(port) },
+    }),
+  );
+  return c;
+}
+
+async function call(name, args = {}, c = client) {
+  const res = await c.callTool({ name, arguments: args });
+  return { text: res.content.map((part) => part.text).join(""), isError: res.isError === true };
+}
+
+before(async () => {
+  assert.ok(existsSync(daemonBin), "native daemon missing: run `make host` in ../daemon first");
+  loader = await startLoader();
+  daemon = spawn(daemonBin, [], {
+    env: { ...process.env, PS5D_PORT: String(DPORT), PS5D_LOADER_PORT: String(LPORT), PS5D_ROOT: root },
+    stdio: "ignore",
+  });
+  client = await connectClient(DPORT);
+  for (let i = 0; ; i++) {
+    const res = await call("ps5_status");
+    if (!res.isError) break;
+    assert.ok(i < 50, "daemon did not start: " + res.text);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+});
+
+after(async () => {
+  await client?.close();
+  daemon?.kill();
+  loader?.close();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+test("lists the three tools", async () => {
+  const { tools } = await client.listTools();
+  assert.deepEqual(tools.map((t) => t.name).sort(), ["ps5_run", "ps5_status", "ps5_upload"]);
+});
+
+test("ps5_status describes the daemon", async () => {
+  const res = await call("ps5_status");
+  assert.equal(res.isError, false);
+  assert.match(res.text, /daemon: ps5d \d+\.\d+\.\d+ at 127\.0\.0\.1:19178/);
+  assert.match(res.text, /script engine: QuickJS/);
+  assert.match(res.text, /jobs: 0 running/);
+});
+
+test("ps5_run runs a script", async () => {
+  const res = await call("ps5_run", { script: "print('sum', [1, 2, 3].reduce((a, b) => a + b)); print({ ok: true })" });
+  assert.equal(res.isError, false);
+  assert.equal(res.text, 'exit code: 0\n--- output ---\nsum 6\n{"ok":true}\n');
+});
+
+test("ps5_run reports a script with no output", async () => {
+  const res = await call("ps5_run", { script: "1 + 1" });
+  assert.equal(res.text, "exit code: 0\n(no output)");
+});
+
+test("ps5_run reports an uncaught script error", async () => {
+  const res = await call("ps5_run", { script: "print('a'); throw new Error('broken')" });
+  assert.equal(res.isError, false);
+  assert.match(res.text, /^exit code: 1\n--- output ---\na\nUncaught: Error: broken\n/);
+});
+
+test("ps5_run enforces the timeout", async () => {
+  const started = Date.now();
+  const res = await call("ps5_run", { script: "print('go'); for (;;) {}", timeout_seconds: 0.5 });
+  assert.ok(Date.now() - started < 3000);
+  assert.equal(res.text, "exit code: 124\ntimed out after 0.5 s; the output below is partial\n--- output ---\ngo\n");
+});
+
+test("ps5_run enforces the memory limit", async () => {
+  const res = await call("ps5_run", { script: "const a = []; for (;;) a.push(new Array(1e5).fill(0))", memory_mb: 32 });
+  assert.match(res.text, /^exit code: 1\n/);
+  assert.match(res.text, /out of memory/);
+});
+
+test("ps5_run sends an ELF to the loader", async () => {
+  const elf = path.join(tmp, "job.elf");
+  writeFileSync(elf, Buffer.concat([Buffer.from("\x7fELF", "latin1"), Buffer.alloc(100000, 7)]));
+  const res = await call("ps5_run", { elf_path: elf });
+  assert.equal(res.isError, false);
+  assert.equal(res.text, "exit code: unknown (ELF jobs do not report one)\n--- output ---\nloader got 100004 bytes\n");
+});
+
+test("ps5_run rejects a file that is not an ELF", async () => {
+  const notElf = path.join(tmp, "notes.txt");
+  writeFileSync(notElf, "just text, long enough");
+  const res = await call("ps5_run", { elf_path: notElf });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /not an ELF/);
+});
+
+test("ps5_run rejects a missing local file", async () => {
+  const res = await call("ps5_run", { elf_path: path.join(tmp, "nope.elf") });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /cannot read .*nope\.elf/);
+});
+
+test("ps5_run needs exactly one of script and elf_path", async () => {
+  for (const args of [{}, { script: "1", elf_path: "/x" }]) {
+    const res = await call("ps5_run", args);
+    assert.equal(res.isError, true);
+    assert.match(res.text, /exactly one/);
+  }
+});
+
+test("ps5_upload writes text content that a script can read", async () => {
+  const up = await call("ps5_upload", { remote_path: root + "in/data.json", content: '{"n": 21, "s": "ação"}' });
+  assert.equal(up.isError, false);
+  assert.match(up.text, /^wrote 24 bytes to /);
+  assert.equal(readFileSync(root + "in/data.json", "utf8"), '{"n": 21, "s": "ação"}');
+
+  const run = await call("ps5_run", {
+    script: "const d = JSON.parse(ps5.readFile(ps5.dataDir + 'in/data.json')); print(d.n * 2, d.s)",
+  });
+  assert.equal(run.text, "exit code: 0\n--- output ---\n42 ação\n");
+});
+
+test("ps5_upload sends a local file byte for byte", async () => {
+  const local = path.join(tmp, "blob.bin");
+  const data = Buffer.from(Array.from({ length: 300000 }, (_, i) => (i * 31) & 0xff));
+  writeFileSync(local, data);
+  const res = await call("ps5_upload", { remote_path: root + "blob.bin", local_path: local });
+  assert.equal(res.isError, false);
+  assert.ok(readFileSync(root + "blob.bin").equals(data));
+});
+
+test("ps5_upload refuses a path outside the data directory", async () => {
+  const res = await call("ps5_upload", { remote_path: tmp + "/outside.txt", content: "x" });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /path must be a file inside/);
+  assert.equal(existsSync(tmp + "/outside.txt"), false);
+});
+
+test("ps5_upload needs exactly one of local_path and content", async () => {
+  const res = await call("ps5_upload", { remote_path: root + "x" });
+  assert.equal(res.isError, true);
+  assert.match(res.text, /exactly one/);
+});
+
+test("jobs sent in parallel all complete", async () => {
+  const runs = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      call("ps5_run", { script: `let s = 0; for (let i = 0; i < 2e6; i++) s += i % ${i + 2}; print(${i})` }),
+    ),
+  );
+  runs.forEach((res, i) => assert.equal(res.text, `exit code: 0\n--- output ---\n${i}\n`));
+});
+
+test("an unreachable daemon gives an actionable error", async () => {
+  const lonely = await connectClient(19179);
+  try {
+    const res = await call("ps5_status", {}, lonely);
+    assert.equal(res.isError, true);
+    assert.match(res.text, /connection to the PS5 daemon at 127\.0\.0\.1:19179 failed/);
+    assert.match(res.text, /make deploy/);
+  } finally {
+    await lonely.close();
+  }
+});

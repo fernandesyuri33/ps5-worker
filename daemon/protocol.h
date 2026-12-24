@@ -1,0 +1,94 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright (C) 2026 Yuri Fernandes */
+
+/* Wire protocol between the PC client and the PS5 job daemon.
+
+   Every message, in both directions, is framed as:
+
+     [4 bytes: length, big-endian][1 byte: type][payload]
+
+   `length` counts the bytes that follow it (type + payload), so it is
+   always >= 1. All multi-byte integers are big-endian.
+
+   A connection carries any number of request/response pairs, one at a
+   time. The daemon closes a connection that stays idle for
+   PS5D_IDLE_TIMEOUT_S seconds.
+
+   Requests (PC -> PS5)
+
+     PS5D_EXEC      [u32 timeout_ms][ELF bytes]
+                    Run the ELF through the console's ELF loader.
+                    timeout_ms == 0 means no limit. On timeout, or if the
+                    client closes (or half-closes) the connection, the
+                    daemon stops waiting but the job keeps running.
+                    Reply: PS5D_RESULT.
+
+     PS5D_SCRIPT    [u32 timeout_ms][u32 mem_limit_mb][JavaScript source, UTF-8]
+                    Run the script inside the daemon (see script.c for what
+                    a script can use). timeout_ms == 0 means no limit;
+                    mem_limit_mb == 0 means PS5D_SCRIPT_MEM_DEFAULT_MB.
+                    Closing the connection stops the script; that includes
+                    half-closing it, so keep the write side open until the
+                    reply arrives.
+                    Reply: PS5D_RESULT with an exit code: 0 success,
+                    1 uncaught error, 124 timed out.
+
+     PS5D_UPLOAD    [u16 path_len][path][file bytes]
+                    Write a file. `path` must be absolute, inside /data/,
+                    with no "." or ".." components. Missing parent
+                    directories are created.
+                    Reply: PS5D_RESULT with exit code 0.
+
+     PS5D_STATUS    (no payload)
+                    Reply: PS5D_STATUS_RESP.
+
+     PS5D_SHUTDOWN  (no payload)
+                    Stop the daemon. Reply: PS5D_RESULT with exit code 0.
+
+   Responses (PS5 -> PC)
+
+     PS5D_RESULT       [u8 flags][i32 exit_code][output bytes]
+                       `exit_code` is meaningful only when PS5D_RES_EXIT_KNOWN
+                       is set. Jobs started through the ELF loader do not
+                       report one, so PS5D_EXEC results never set it.
+                       `output` is what the job printed (for ELF jobs,
+                       stdout and stderr interleaved).
+
+     PS5D_STATUS_RESP  UTF-8 JSON object. A value is null when the console
+                       did not provide it. Keys: version, quickjs, pid, uptime_s, ncpu,
+                       cpu_temp_c, soc_temp_c, cpu_freq_mhz, load (array of
+                       3), mem_total, mem_free (bytes), conns_active,
+                       jobs_active, jobs_total. On the console mem_total and
+                       mem_free are the flexible memory budget of a payload
+                       process, and load is always null.
+
+     PS5D_ERROR        UTF-8 message. The request was not carried out. */
+
+#pragma once
+
+#define PS5D_VERSION "0.2.0"
+
+#define PS5D_PORT 9078
+#define PS5D_LOADER_PORT 9021
+
+#define PS5D_EXEC 0x01
+#define PS5D_UPLOAD 0x02
+#define PS5D_STATUS 0x03
+#define PS5D_RESULT 0x04
+#define PS5D_STATUS_RESP 0x05
+#define PS5D_SHUTDOWN 0x06
+#define PS5D_SCRIPT 0x07
+#define PS5D_ERROR 0x7f
+
+#define PS5D_RES_EXIT_KNOWN 0x01 /* exit_code field is valid */
+#define PS5D_RES_TIMED_OUT 0x02  /* job exceeded timeout_ms; output is partial */
+#define PS5D_RES_TRUNCATED 0x04  /* output exceeded PS5D_MAX_OUTPUT */
+
+#define PS5D_MAX_MSG (512u << 20)   /* largest accepted request */
+#define PS5D_MAX_OUTPUT (8u << 20)  /* job output kept per result */
+#define PS5D_MAX_SCRIPT (32u << 20)  /* largest script source */
+#define PS5D_SCRIPT_MEM_DEFAULT_MB 1024
+#define PS5D_SCRIPT_MEM_MAX_MB 4096
+#define PS5D_MAX_PATH 1024
+#define PS5D_MAX_CONNS 16
+#define PS5D_IDLE_TIMEOUT_S 30

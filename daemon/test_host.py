@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Yuri Fernandes
+"""Tests for the daemon, run on the PC against the native build.
+
+    make host && ./test_host.py
+
+A stand-in for the console's ELF loader listens on a local port. It treats
+the bytes after the ELF magic as a command (see fake_loader), which lets the
+tests produce slow jobs and large outputs.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import ps5ctl as c
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(HERE, "ps5d-host")
+HOST = "127.0.0.1"
+DPORT, LPORT = 19078, 19021
+MAGIC = b"\x7fELF"
+
+TMP = tempfile.mkdtemp(prefix="ps5d-test-")
+ROOT = TMP + "/root/"
+os.mkdir(ROOT)
+
+failures = 0
+daemons = []
+
+
+def check(name, cond, detail=""):
+    global failures
+    print(("PASS  " if cond else "FAIL  ") + name + ("" if cond else f"   {detail!r}"))
+    if not cond:
+        failures += 1
+
+
+def fake_loader():
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((HOST, LPORT))
+    srv.listen(32)
+
+    def serve(conn):
+        data = b""
+        while chunk := conn.recv(1 << 16):
+            data += chunk
+        cmd = data[4:64]
+        try:
+            if cmd.startswith(b"sleep:"):
+                conn.sendall(b"before sleep\n")
+                time.sleep(float(cmd[6:].split(b";")[0]))
+                conn.sendall(b"after sleep\n")
+            elif cmd.startswith(b"big:"):
+                conn.sendall(b"x" * int(cmd[4:].split(b";")[0]))
+            else:
+                digest = hashlib.sha256(data).hexdigest().encode()
+                conn.sendall(b"got %d bytes sha=%s\n" % (len(data), digest))
+        except OSError:
+            pass  # the daemon stopped listening (timeout or client left)
+        conn.close()
+
+    def loop():
+        while True:
+            conn, _ = srv.accept()
+            threading.Thread(target=serve, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def start_daemon(loader_port=LPORT):
+    """Start a daemon and wait until this very process answers a status call."""
+    env = dict(os.environ, PS5D_PORT=str(DPORT), PS5D_LOADER_PORT=str(loader_port), PS5D_ROOT=ROOT)
+    log = open(os.path.join(TMP, "daemon.log"), "ab")
+    proc = subprocess.Popen([BIN], env=env, stdout=log, stderr=log)
+    daemons.append(proc)
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            t, b = req(c.STATUS)
+            if t == c.STATUS_RESP and json.loads(b)["pid"] == proc.pid:
+                return proc
+        except (OSError, ConnectionError):
+            pass
+        time.sleep(0.1)
+    raise SystemExit("daemon did not start; see " + log.name)
+
+
+def req(msg_type, payload=b""):
+    return c.request(HOST, DPORT, msg_type, payload)
+
+
+def status():
+    return json.loads(req(c.STATUS)[1])
+
+
+def run_elf(elf, timeout_ms=0):
+    return req(c.EXEC, struct.pack(">I", timeout_ms) + elf)
+
+
+def upload(path, data):
+    p = path.encode() if isinstance(path, str) else path
+    return req(c.UPLOAD, struct.pack(">H", len(p)) + p + data)
+
+
+def parse(body):
+    return body[0], struct.unpack(">i", body[1:5])[0], body[5:]
+
+
+def js(source, timeout_ms=10000, mem_mb=0):
+    """Run a script; returns (flags, exit_code, output text)."""
+    t, b = req(c.SCRIPT, struct.pack(">II", timeout_ms, mem_mb) + source.encode())
+    assert t == c.RESULT, (t, b)
+    flags, code, out = parse(b)
+    return flags, code, out.decode(errors="replace")
+
+
+class Conn:
+    """One connection carrying several requests."""
+
+    def __init__(self):
+        self.sock = socket.create_connection((HOST, DPORT))
+
+    def send(self, msg_type, payload=b""):
+        self.sock.sendall(struct.pack(">IB", 1 + len(payload), msg_type) + payload)
+
+    def recv(self):
+        n, t = struct.unpack(">IB", c.recv_exact(self.sock, 5))
+        return t, c.recv_exact(self.sock, n - 1)
+
+    def rr(self, msg_type, payload=b""):
+        self.send(msg_type, payload)
+        return self.recv()
+
+    def close(self):
+        self.sock.close()
+
+
+def test_status():
+    st = status()
+    check("status", st["version"] and st["ncpu"] > 0 and st["jobs_total"] == 0 and st["quickjs"], st)
+
+
+def test_exec():
+    elf = MAGIC + os.urandom(300000)
+    t, b = run_elf(elf)
+    f, code, out = parse(b)
+    want = b"got %d bytes sha=%s\n" % (len(elf), hashlib.sha256(elf).hexdigest().encode())
+    check("exec relays the whole ELF", t == c.RESULT and f == 0 and out == want, (t, f, out[:80]))
+
+    t, b = run_elf(MAGIC)
+    check("exec accepts a 4-byte ELF", t == c.RESULT and parse(b)[2].startswith(b"got 4 bytes"), (t, b[:80]))
+
+    t, b = run_elf(b"MZ" + b"\0" * 100000)
+    check("exec rejects a non-ELF", t == c.ERROR and b"not an ELF" in b, (t, b))
+    t, b = run_elf(b"ab")
+    check("exec rejects a short payload", t == c.ERROR, (t, b))
+
+    t0 = time.time()
+    t, b = run_elf(MAGIC + b"sleep:5;", 700)
+    f, code, out = parse(b)
+    dt = time.time() - t0
+    check("exec times out", f == c.RES_TIMED_OUT and out == b"before sleep\n" and 0.6 < dt < 1.5, (f, out, dt))
+
+    t, b = run_elf(MAGIC + b"sleep:1;", 5000)
+    f, code, out = parse(b)
+    check("exec finishes within its timeout", f == 0 and out == b"before sleep\nafter sleep\n", (f, out))
+
+    t, b = run_elf(MAGIC + b"big:9000000;")
+    f, code, out = parse(b)
+    check("exec output is cut at 8 MiB", f == c.RES_TRUNCATED and len(out) == 8 << 20, (f, len(out)))
+    t, b = run_elf(MAGIC + b"big:3000000;")
+    f, code, out = parse(b)
+    check("exec large output arrives intact", f == 0 and out == b"x" * 3000000, (f, len(out)))
+
+    conn = Conn()
+    conn.send(c.EXEC, struct.pack(">I", 0) + MAGIC + b"sleep:30;")
+    time.sleep(0.5)
+    before = status()
+    conn.close()
+    time.sleep(1.5)
+    after = status()
+    check("exec stops waiting when the client leaves",
+          before["jobs_active"] == 1 and after["jobs_active"] == 0 and after["conns_active"] == 1, (before, after))
+
+    results = [None] * 8
+
+    def job(i):
+        results[i] = run_elf(MAGIC + b"sleep:1;" + bytes([i]) * 1000)
+
+    t0 = time.time()
+    threads = [threading.Thread(target=job, args=(i,)) for i in range(8)]
+    [th.start() for th in threads]
+    [th.join() for th in threads]
+    dt = time.time() - t0
+    ok = all(r[0] == c.RESULT and parse(r[1])[2] == b"before sleep\nafter sleep\n" for r in results)
+    check("8 ELF jobs run concurrently", ok and dt < 2.5, dt)
+
+
+def test_framing():
+    conn = Conn()
+    a = conn.rr(c.STATUS)[0]
+    b = conn.rr(c.EXEC, struct.pack(">I", 0) + b"JUNK" * 50000)[0]
+    d = conn.rr(0x42, b"zzz")[0]
+    e = conn.rr(c.SCRIPT, b"abc")[0]
+    g = conn.rr(c.EXEC, struct.pack(">I", 0) + MAGIC + b"hi")
+    h = conn.rr(c.SCRIPT, struct.pack(">II", 0, 0) + b"print('same connection')")
+    conn.close()
+    check("a connection stays usable after rejected requests",
+          (a, b, d, e, g[0]) == (c.STATUS_RESP, c.ERROR, c.ERROR, c.ERROR, c.RESULT)
+          and b"got 6 bytes" in g[1] and h[1].endswith(b"same connection\n"), (a, b, d, e, g, h))
+
+    conn = Conn()
+    conn.send(c.STATUS)
+    conn.send(c.SCRIPT, struct.pack(">II", 0, 0) + b"print(1)")
+    conn.send(c.STATUS)
+    kinds = [conn.recv()[0] for _ in range(3)]
+    conn.close()
+    check("pipelined requests are answered in order", kinds == [c.STATUS_RESP, c.RESULT, c.STATUS_RESP], kinds)
+
+    conn = Conn()
+    conn.sock.sendall(struct.pack(">IB", 0, c.STATUS))
+    check("zero length is rejected", conn.recv()[0] == c.ERROR)
+    conn.close()
+
+    socks = [socket.create_connection((HOST, DPORT)) for _ in range(16)]
+    time.sleep(0.3)
+    t, b = req(c.STATUS)
+    check("a 17th connection is refused as busy", t == c.ERROR and b"busy" in b, (t, b))
+    [s.close() for s in socks]
+    time.sleep(0.5)
+    check("connections are released", status()["conns_active"] == 1)
+
+
+def test_upload():
+    data = os.urandom(1234567)
+    target = ROOT + "a/b/c/file.bin"
+    t, b = upload(target, data)
+    f, code, out = parse(b)
+    check("upload creates parent directories",
+          t == c.RESULT and f == c.RES_EXIT_KNOWN and code == 0 and open(target, "rb").read() == data, (t, b[:100]))
+    t, b = upload(target, b"short")
+    check("upload overwrites and leaves no temp file",
+          open(target, "rb").read() == b"short" and os.listdir(ROOT + "a/b/c") == ["file.bin"], os.listdir(ROOT + "a/b/c"))
+    t, b = upload(ROOT + "empty", b"")
+    check("upload of an empty file", t == c.RESULT and os.path.getsize(ROOT + "empty") == 0, (t, b))
+
+    bad = [ROOT + "../evil", ROOT + "a/../../evil", "/etc/evil", "relative", ROOT, ROOT + "dir/",
+           ROOT + "a//b", ROOT + "./x", TMP + "/rootevil", ROOT + "x\0y"]
+    rejected = [upload(p, b"data")[0] == c.ERROR for p in bad]
+    check("upload rejects paths outside the root", all(rejected), list(zip(bad, rejected)))
+    check("nothing was written outside the root", sorted(os.listdir(TMP)) == ["daemon.log", "root"], os.listdir(TMP))
+
+    t, b = upload(target + "/x", b"data")
+    check("upload below a regular file fails cleanly", t == c.ERROR, (t, b))
+    t, b = req(c.UPLOAD, struct.pack(">H", 5000) + b"x" * 100)
+    check("upload rejects a bad path length", t == c.ERROR, (t, b))
+
+
+def test_script():
+    f, code, out = js("print('hello', 1 + 1); console.log({a: [1, 2], b: 'x'}); console.error('err')")
+    check("script prints", (f, code, out) == (c.RES_EXIT_KNOWN, 0, 'hello 2\n{"a":[1,2],"b":"x"}\nerr\n'), (f, code, out))
+
+    f, code, out = js("")
+    check("empty script", (code, out) == (0, ""), (code, out))
+
+    f, code, out = js("print('ação ✓ 日本')")
+    check("script handles UTF-8", out == "ação ✓ 日本\n", out)
+
+    f, code, out = js("let s = 0; for (let i = 0; i < 1e6; i++) s += i; print(s); print(typeof performance.now(), new Date().getFullYear() > 2000)")
+    check("script computes", out == "499999500000\nnumber true\n", out)
+
+    f, code, out = js("print('before');\nfunction boom() { throw new TypeError('bad thing'); }\nboom();\nprint('after')")
+    check("uncaught error is reported with its stack",
+          code == 1 and out.startswith("before\nUncaught: TypeError: bad thing\n") and "boom" in out and "after" not in out, (code, out))
+
+    f, code, out = js("throw 42")
+    check("uncaught non-error value", (code, out) == (1, "Uncaught: 42\n"), (code, out))
+
+    f, code, out = js("print('x'); let = ;")
+    check("syntax error", code == 1 and out.startswith("Uncaught: SyntaxError") and "x\n" not in out, (code, out))
+
+    f, code, out = js("const v = await Promise.resolve(41); print(v + 1); const r = await (async () => 'async ok')(); print(r)")
+    check("top-level await", (code, out) == (0, "42\nasync ok\n"), (code, out))
+
+    f, code, out = js("Promise.resolve().then(() => print('then ran')); print('first')")
+    check("pending promise reactions run", (code, out) == (0, "first\nthen ran\n"), (code, out))
+
+    f, code, out = js("await Promise.reject(new Error('rejected'))")
+    check("rejected top-level await", code == 1 and out.startswith("Uncaught: Error: rejected"), (code, out))
+
+    f, code, out = js("(async () => { throw new Error('lost') })(); print('continues')")
+    check("unhandled rejection is reported",
+          code == 1 and out.startswith("continues\nUnhandled promise rejection: Error: lost"), (code, out))
+
+    f, code, out = js("const p = Promise.reject(new Error('late')); await null; p.catch(e => print('caught', e.message))")
+    check("rejection handled later is not an error", (code, out) == (0, "caught late\n"), (code, out))
+
+    f, code, out = js("print('waiting'); await new Promise(() => {})")
+    check("await that can never settle is reported", code == 1 and out.startswith("waiting\nerror: the script is still waiting"), (code, out))
+
+    t0 = time.time()
+    f, code, out = js("print('spin'); for (;;) {}", timeout_ms=500)
+    dt = time.time() - t0
+    check("script timeout stops a busy loop",
+          f == c.RES_EXIT_KNOWN | c.RES_TIMED_OUT and code == 124 and out == "spin\n" and 0.4 < dt < 1.5, (f, code, out, dt))
+
+    f, code, out = js("try { for (;;) {} } catch (e) { print('caught') } finally { print('finally') }; print('after')", timeout_ms=300)
+    check("timeout cannot be caught by the script", code == 124 and "caught" not in out and "after" not in out, (code, out))
+
+    f, code, out = js("await null; for (;;) {}", timeout_ms=300)
+    check("timeout inside async code", code == 124 and f & c.RES_TIMED_OUT, (f, code, out))
+
+    f, code, out = js("Promise.resolve().then(() => { for (;;) {} })", timeout_ms=300)
+    check("timeout inside a promise reaction", code == 124, (code, out))
+
+    f, code, out = js("/(a+)+$/.test('a'.repeat(40) + 'b'); print('done')", timeout_ms=500)
+    check("timeout inside a runaway regex", code == 124, (code, out))
+
+    f, code, out = js("const a = []; for (;;) a.push(new Array(100000).fill(1))", mem_mb=64)
+    check("memory limit", code == 1 and "out of memory" in out, (code, out[:200]))
+
+    f, code, out = js("function f() { return f() + 1 } try { f() } catch (e) { print(e.constructor.name) }")
+    check("stack overflow is a catchable error", (code, out) == (0, "RangeError\n"), (code, out))
+
+    f, code, out = js("function f() { return f() + 1 } f()")
+    check("uncaught stack overflow", code == 1 and "RangeError" in out, (code, out[:200]))
+
+    f, code, out = js("for (let i = 0; i < 300000; i++) print('line ' + 'x'.repeat(40))")
+    check("script output is cut at 8 MiB", f == c.RES_EXIT_KNOWN | c.RES_TRUNCATED and len(out) == 8 << 20, (f, len(out)))
+
+    f, code, out = js(f"""
+        const p = ps5.dataDir + 'js/out/text.txt';
+        ps5.writeFile(p, 'olá\\n');
+        print(JSON.stringify(ps5.readFile(p)));
+        const bytes = new Uint8Array([0, 1, 2, 255]);
+        ps5.writeFile(ps5.dataDir + 'js/bytes.bin', bytes);
+        ps5.writeFile(ps5.dataDir + 'js/slice.bin', new Uint16Array([1, 2, 3, 4]).subarray(1, 3));
+        ps5.writeFile(ps5.dataDir + 'js/buf.bin', bytes.buffer);
+        const back = ps5.readFileBytes(ps5.dataDir + 'js/bytes.bin');
+        print(back instanceof Uint8Array, Array.from(back).join(','));
+        print(ps5.dataDir === {json.dumps(ROOT)});
+    """)
+    files_ok = (open(ROOT + "js/out/text.txt", "rb").read() == "olá\n".encode()
+                and open(ROOT + "js/bytes.bin", "rb").read() == bytes([0, 1, 2, 255])
+                and open(ROOT + "js/slice.bin", "rb").read() == struct.pack("<HH", 2, 3)
+                and open(ROOT + "js/buf.bin", "rb").read() == bytes([0, 1, 2, 255]))
+    check("script file access", code == 0 and out == '"olá\\n"\ntrue 0,1,2,255\ntrue\n' and files_ok, (code, out))
+
+    blob = os.urandom(200000)
+    upload(ROOT + "in/blob.bin", blob)
+    f, code, out = js("const b = ps5.readFileBytes(ps5.dataDir + 'in/blob.bin'); let s = 0; for (const x of b) s += x; print(b.length, s)")
+    check("script reads an uploaded file", out == f"{len(blob)} {sum(blob)}\n", out)
+
+    f, code, out = js("""
+        for (const p of ['/etc/passwd', ps5.dataDir + '../x', 'rel', ps5.dataDir]) {
+            try { ps5.readFile(p); print('read', p) } catch (e) { print(e.constructor.name) }
+            try { ps5.writeFile(p, 'x'); print('wrote', p) } catch (e) { print(e.constructor.name) }
+        }
+        try { ps5.readFile(ps5.dataDir + 'missing') } catch (e) { print(e.message.includes('cannot read')) }
+    """)
+    check("script file access is confined to the root", (code, out) == (0, "RangeError\n" * 8 + "true\n"), (code, out))
+
+    conn = Conn()
+    conn.send(c.SCRIPT, struct.pack(">II", 0, 0) + b"for (;;) {}")
+    time.sleep(0.5)
+    before = status()
+    conn.close()
+    time.sleep(1.0)
+    after = status()
+    check("closing the connection stops the script",
+          before["jobs_active"] == 1 and after["jobs_active"] == 0, (before, after))
+
+    results = [None] * 8
+
+    def job(i):
+        results[i] = js(f"let s = 0; for (let i = 0; i < 3e6; i++) s += i % {i + 2}; print({i}, s)")
+
+    threads = [threading.Thread(target=job, args=(i,)) for i in range(8)]
+    [th.start() for th in threads]
+    [th.join() for th in threads]
+    ok = all(r[1] == 0 and r[2].startswith(f"{i} ") for i, r in enumerate(results))
+    check("8 scripts run concurrently and stay isolated", ok, results)
+
+    f, code, out = js("globalThis.leak = 1; print(typeof leak)")
+    f2, code2, out2 = js("print(typeof leak)")
+    check("each script gets a fresh runtime", out == "number\n" and out2 == "undefined\n", (out, out2))
+
+    f, code, out = js("try { ps5.writeFile(ps5.dataDir + 'nodata') } catch (e) { print(e.constructor.name) }")
+    check("writeFile without data is a TypeError", out == "TypeError\n" and not os.path.exists(ROOT + "nodata"), out)
+
+    t, b = req(c.SCRIPT, b"\0\0")
+    check("script rejects a short payload", t == c.ERROR, (t, b))
+
+
+def test_lifecycle(first):
+    second = start_daemon()
+    check("a new daemon replaces the running one", first.wait(timeout=10) == 0 and second.poll() is None)
+    check("the new daemon starts clean", status()["jobs_total"] == 0)
+
+    t, b = req(c.SHUTDOWN)
+    check("shutdown", t == c.RESULT and parse(b)[1] == 0 and second.wait(timeout=10) == 0, (t, b))
+
+    third = start_daemon(loader_port=19999)
+    t, b = run_elf(MAGIC + b"x" * 200000)
+    check("unreachable loader is reported", t == c.ERROR and b"loader" in b, (t, b))
+    req(c.SHUTDOWN)
+    third.wait(timeout=10)
+
+
+def main():
+    if not os.path.exists(BIN):
+        raise SystemExit("ps5d-host not found: run `make host` first")
+    fake_loader()
+    first = start_daemon()
+    try:
+        test_status()
+        test_exec()
+        test_framing()
+        test_upload()
+        test_script()
+        check("the daemon survived every test", first.poll() is None)
+        test_lifecycle(first)
+    finally:
+        for proc in daemons:
+            if proc.poll() is None:
+                proc.kill()
+    if failures:
+        print(f"\n{failures} failure(s); daemon log kept at {TMP}/daemon.log")
+        return 1
+    shutil.rmtree(TMP)
+    print("\nall passed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

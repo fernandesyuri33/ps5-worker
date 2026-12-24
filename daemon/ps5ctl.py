@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Yuri Fernandes
+"""Command-line client for the PS5 job daemon (protocol: see protocol.h).
+
+  ps5ctl.py status
+  ps5ctl.py exec job.elf [--timeout SECONDS]
+  ps5ctl.py script job.js [--timeout SECONDS] [--memory MIB]
+  ps5ctl.py script -e 'print(1 + 1)'
+  ps5ctl.py upload local_file /data/remote_file
+  ps5ctl.py shutdown
+
+The console's address comes from --host, else the PS5_HOST environment
+variable, else the .env file at the repository root (see .env.example).
+"""
+
+import argparse
+import json
+import os
+import socket
+import struct
+import sys
+
+EXEC, UPLOAD, STATUS, RESULT, STATUS_RESP, SHUTDOWN, SCRIPT, ERROR = 1, 2, 3, 4, 5, 6, 7, 0x7F
+RES_EXIT_KNOWN, RES_TIMED_OUT, RES_TRUNCATED = 1, 2, 4
+
+
+def load_local_env():
+    """Read KEY=VALUE lines from the repository's .env into the environment.
+
+    Variables that are already set win, so a real environment variable
+    overrides the file.
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".env")
+    try:
+        f = open(path)
+    except OSError:
+        return
+    with f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                key, value = line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip())
+
+
+NO_HOST = "no console address: pass --host, set PS5_HOST, or copy .env.example to .env and edit it"
+
+
+def recv_exact(sock, n):
+    chunks = []
+    while n:
+        chunk = sock.recv(min(n, 1 << 16))
+        if not chunk:
+            raise ConnectionError("daemon closed the connection")
+        chunks.append(chunk)
+        n -= len(chunk)
+    return b"".join(chunks)
+
+
+def request(host, port, msg_type, payload=b""):
+    with socket.create_connection((host, port), timeout=10) as sock:
+        sock.settimeout(None)
+        sock.sendall(struct.pack(">IB", 1 + len(payload), msg_type) + payload)
+        length, reply_type = struct.unpack(">IB", recv_exact(sock, 5))
+        return reply_type, recv_exact(sock, length - 1)
+
+
+def show(reply_type, body):
+    """Print a reply and return the process exit status."""
+    if reply_type == ERROR:
+        print("daemon error: " + body.decode(errors="replace"), file=sys.stderr)
+        return 1
+    if reply_type == STATUS_RESP:
+        print(json.dumps(json.loads(body), indent=2))
+        return 0
+    if reply_type == RESULT:
+        flags, exit_code = struct.unpack(">Bi", body[:5])
+        sys.stdout.buffer.write(body[5:])
+        sys.stdout.flush()
+        notes = []
+        if flags & RES_TIMED_OUT:
+            notes.append("timed out")
+        if flags & RES_TRUNCATED:
+            notes.append("output truncated")
+        notes.append(f"exit code {exit_code}" if flags & RES_EXIT_KNOWN else "exit code unknown")
+        print("[" + ", ".join(notes) + "]", file=sys.stderr)
+        if flags & RES_TIMED_OUT:
+            return 124
+        return exit_code & 0xFF if flags & RES_EXIT_KNOWN else 0
+    print(f"unexpected reply type 0x{reply_type:02x}", file=sys.stderr)
+    return 1
+
+
+def main():
+    load_local_env()
+    parser = argparse.ArgumentParser(description="Client for the PS5 job daemon")
+    parser.add_argument("--host", default=os.environ.get("PS5_HOST"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("PS5D_PORT", "9078")))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    sub.add_parser("shutdown")
+    p_exec = sub.add_parser("exec")
+    p_exec.add_argument("elf")
+    p_exec.add_argument("--timeout", type=float, default=0, help="seconds, 0 = no limit")
+    p_script = sub.add_parser("script")
+    p_script.add_argument("file", nargs="?", help="JavaScript file, or - for stdin")
+    p_script.add_argument("-e", "--eval", help="JavaScript source given inline")
+    p_script.add_argument("--timeout", type=float, default=0, help="seconds, 0 = no limit")
+    p_script.add_argument("--memory", type=int, default=0, help="MiB, 0 = daemon default")
+    p_upload = sub.add_parser("upload")
+    p_upload.add_argument("local")
+    p_upload.add_argument("remote")
+    args = parser.parse_args()
+    if not args.host:
+        parser.error(NO_HOST)
+
+    if args.cmd == "status":
+        reply = request(args.host, args.port, STATUS)
+    elif args.cmd == "shutdown":
+        reply = request(args.host, args.port, SHUTDOWN)
+    elif args.cmd == "exec":
+        with open(args.elf, "rb") as f:
+            elf = f.read()
+        payload = struct.pack(">I", int(args.timeout * 1000)) + elf
+        reply = request(args.host, args.port, EXEC, payload)
+    elif args.cmd == "script":
+        if args.eval is not None:
+            source = args.eval.encode()
+        elif args.file in (None, "-"):
+            source = sys.stdin.buffer.read()
+        else:
+            with open(args.file, "rb") as f:
+                source = f.read()
+        payload = struct.pack(">II", int(args.timeout * 1000), args.memory) + source
+        reply = request(args.host, args.port, SCRIPT, payload)
+    else:
+        with open(args.local, "rb") as f:
+            data = f.read()
+        path = args.remote.encode()
+        reply = request(args.host, args.port, UPLOAD, struct.pack(">H", len(path)) + path + data)
+    return show(*reply)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as e:
+        print(f"ps5ctl: {e}", file=sys.stderr)
+        sys.exit(2)

@@ -1,0 +1,15 @@
+# Build outputs
+daemon/build/
+daemon/daemon.elf
+daemon/ps5d-host
+probes/*.elf
+mcp-server/dist/
+__pycache__/
+
+# Dependencies fetched at build time
+mcp-server/node_modules/
+vendor/sdk-dl/
+
+# Local configuration and notes
+.env
+.local/

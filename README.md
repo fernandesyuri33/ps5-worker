@@ -1,0 +1,147 @@
+# ps5-worker
+
+Use a jailbroken PS5 as a compute worker for AI agents: an agent on your PC
+sends a job over the local network and gets the result back as a normal
+tool call.
+
+```
+agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5d (PS5, C)
+                                                          ├─ JavaScript jobs: QuickJS inside the daemon
+                                                          └─ ELF jobs: handed to the console's ELF loader
+```
+
+- **`ps5d`**, the job daemon, is a payload that runs on the console. It
+  runs JavaScript itself, in an embedded QuickJS with a timeout and a
+  memory limit per job, and hands native ELF jobs to the ELF loader the
+  jailbreak already provides.
+- **The MCP server** runs on the PC and gives agents three tools:
+  `ps5_run`, `ps5_upload` and `ps5_status`.
+
+**Status: early.** The daemon's ELF, upload and status paths are validated
+on a console. JavaScript jobs and the MCP server pass their tests on the PC
+but have not yet run against a console. [ROADMAP.md](ROADMAP.md) has the
+phases, what works today, the design decisions and what comes next.
+
+## What it is for
+
+- Running agent-written code away from your PC: a script has no network
+  and sees only `/data/` on the console.
+- Pure computation in parallel: up to 16 jobs at once, each with up to
+  4 GiB of memory.
+- Processing files you upload to the console.
+
+It is not a general-purpose computer: scripts have no network, no `npm`
+packages and no Node.js APIs, and QuickJS is an interpreter, so a single
+job is slower than the same code under Node on a desktop. See "What it does
+once phase 4 passes" in the roadmap for the full picture.
+
+## Scope
+
+- This is a networked application: a job server on the console and a
+  client on the PC. It is not a jailbreak or an exploit, and it contains
+  none. You need a console that is already jailbroken and running an ELF
+  loader.
+- It has nothing to do with piracy: no game dumps, no package installers,
+  no license bypasses.
+- **There is no authentication.** Anyone on your network who can reach the
+  daemon's port can run code on the console, exactly as with the ELF loader
+  itself. Use it only on a network you trust.
+
+## Requirements
+
+- A jailbroken PS5 with an ELF loader listening on port 9021. Developed on
+  firmware 14.10.
+- On the PC: Linux, `clang`, `make`, `socat`, `curl`, `unzip`, Python 3,
+  and Node.js 20.12 or newer for the MCP server.
+
+## Quick start
+
+```bash
+# 1. Get the PS5 payload SDK (not kept in this repository)
+scripts/fetch-sdk.sh
+
+# 2. Tell the tools where your console is
+cp .env.example .env        # then edit PS5_HOST
+
+# 3. Build the daemon and send it to the console
+cd daemon
+make
+make deploy
+
+# 4. Talk to it
+./ps5ctl.py status
+./ps5ctl.py script -e 'print("hello from the console", 6 * 7)' --timeout 10
+
+# 5. Build the MCP server
+cd ../mcp-server
+npm install && npm run build
+```
+
+Then register the MCP server with your agent host: it is a stdio server,
+`node mcp-server/dist/index.js`. For Claude Code sessions started in this
+repository, `.mcp.json` already does it. Details are under "Registering the
+MCP server" in the roadmap.
+
+## Tests
+
+```bash
+cd daemon && make test            # daemon, on the PC, against a native build
+cd mcp-server && npm test         # MCP server, on the PC (needs `make host` in daemon/)
+cd daemon && make console-test    # deploys, then runs the tests that need a console
+```
+
+The same daemon source builds for the console and for the PC, so most
+behaviour is tested without a console.
+
+## Project layout
+
+```
+daemon/          — the job daemon (C), its tests and a CLI client (ps5ctl.py)
+mcp-server/      — the MCP server (TypeScript)
+probes/          — small payloads that check what the console allows; results in probes/RESULTS.md
+scripts/         — fetch-sdk.sh, which downloads the SDK
+vendor/quickjs/  — QuickJS-ng 0.19.0, linked into the daemon
+vendor/sdk-dl/   — ps5-payload-sdk v0.50 (downloaded by fetch-sdk.sh, not in the repository)
+```
+
+The wire protocol between the PC and the daemon is specified in
+`daemon/protocol.h`.
+
+## Credits
+
+This project stands on other people's work:
+
+- **[ps5-payload-sdk](https://github.com/ps5-payload-dev/sdk)** by John
+  Törnblom and contributors (GPL-3.0-or-later). The daemon and the probes
+  are built with it, and its ELF loader is what runs ELF jobs on the
+  console.
+- **[QuickJS-ng](https://github.com/quickjs-ng/quickjs)** by Fabrice
+  Bellard, Charlie Gordon and the QuickJS-ng contributors (MIT). It is the
+  JavaScript engine inside the daemon; an unmodified copy of version 0.19.0
+  is in `vendor/quickjs/`, with its license.
+- **[Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)**
+  (MIT) and **[Zod](https://github.com/colinhacks/zod)** (MIT), used by the
+  MCP server.
+
+Other projects that connect AI agents to a PS5 are listed under "Related
+projects" in [ROADMAP.md](ROADMAP.md).
+
+The code in this repository was written with Claude Code.
+
+## License
+
+Copyright (C) 2026 Yuri Fernandes
+
+This program is free software: you can redistribute it and/or modify it
+under the terms of the GNU General Public License as published by the Free
+Software Foundation, either version 3 of the License, or (at your option)
+any later version. It is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE)
+for the full text.
+
+`vendor/quickjs/` is third-party code under the MIT license; see
+`vendor/quickjs/LICENSE`.
+
+PlayStation and PS5 are trademarks of Sony Interactive Entertainment. This
+project is not affiliated with or endorsed by Sony.
