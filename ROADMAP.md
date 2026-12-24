@@ -22,7 +22,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 1 | Job daemon: ELF jobs, upload, status | Done, validated on the console |
 | 2 | JavaScript jobs (QuickJS inside the daemon) | Done, validated on the console |
 | 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_status` | Done, validated against the console |
-| 4 | Console validation of phases 2 and 3 | Done on 2026-12-24, except a run from an agent session (see phase 4) |
+| 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | **Next.** Not started; the probe for ELF job control passed |
 | 6 | Real compute: native-speed jobs | Not started |
 
@@ -178,7 +178,7 @@ tests after that point report "lost the daemon": redeploy with
 - [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 17 tests)
 - [x] Registration for Claude Code (`.mcp.json`)
 
-### Phase 4 — Console validation — done, one check left
+### Phase 4 — Console validation — done
 
 Run on 2026-12-24 with daemon 0.3.0; figures in `probes/RESULTS.md`.
 
@@ -186,9 +186,9 @@ Run on 2026-12-24 with daemon 0.3.0; figures in `probes/RESULTS.md`.
       hardware
 - [x] An MCP client drives `ps5_status`, `ps5_upload` and `ps5_run`
       (script and ELF) through the MCP server against the console
-- [ ] The same from an agent session with the server registered through
-      `.mcp.json`. Not done: the session that did the validation did not
-      have the server loaded.
+- [x] The same from an agent session (Claude Code) with the server
+      registered through `.mcp.json`: status, upload, script jobs with
+      exit codes 0, 1 and 124, and an ELF job
 - [x] Measured figures and the probe 6 output recorded
 - [x] Fixed what the console disagreed with:
   - Parallel jobs were capped at about 3 times one job, because the loader

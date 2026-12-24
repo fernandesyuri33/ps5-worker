@@ -175,13 +175,14 @@ Also settled:
 
 ### The listening socket can die
 
-- Seen twice. A 0.2.0 daemon was found alive, refusing connections and
+- Seen on three daemon instances. A 0.2.0 daemon was found alive, refusing connections and
   using a full CPU, which is what its accept loop does when the listening
   socket stops working. A 0.3.0 daemon logged the event itself, 123 s
   after it started: `poll` flagged the listening socket, with error 163
   (0xa3), which is not in the SDK's `errno.h`.
-- What triggers it is **not known**. A later 0.3.0 instance ran for several
-  minutes of tests without it.
+- What triggers it is **not known**. A later 0.3.0 instance ran for ten
+  minutes, tests included, without it, then logged it six times within 35
+  seconds while no job was running, and kept serving afterwards.
 - The daemon now reopens the socket (worked on the console: "listening
   again on port 9078" in the same second) and a new daemon kills leftover
   instances that no longer answer.
