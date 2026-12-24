@@ -235,6 +235,18 @@ Run through the daemon, console at the home screen.
   whole ELF from the client first, then, one job at a time, lists the
   loader's children, sends the ELF in one go and looks for the new child.
 
+### p12_fds — Can the daemon recognise its own job for certain?
+
+The daemon takes the one new child of the loader for its job. Certainty
+would come from checking that the process holds the other end of the
+daemon's connection to the loader, which a job gets as its stdout.
+
+- `kern.proc.filedesc` and the older `kern.proc.ofiledesc`: ❌ `ENOENT`,
+  for the probe's own pid and for every other payload. A payload cannot
+  list the descriptors or sockets of a process, itself included.
+- **Conclusion: not possible this way.** What is left is in ROADMAP.md,
+  decision 1.
+
 ### Script jobs could stall the daemon
 
 - Seen with 0.3.0 and reproduced on purpose: while script jobs were

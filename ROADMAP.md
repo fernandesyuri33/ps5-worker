@@ -103,9 +103,19 @@ tests after that point report "lost the daemon": redeploy with
    "the one new child" hold, the daemon starts ELF jobs one at a time (they
    then run concurrently). An ELF that someone else sends to the loader in
    that same moment makes two new children, and the daemon then takes
-   neither: that job gets no exit code and cannot be stopped, as before
-   0.4.0. Not covered: if the daemon's own ELF fails to start in that same
-   moment, the daemon would take the other one for its job.
+   neither: that job still runs and returns its output, but gets no exit
+   code and cannot be stopped, as before 0.4.0. Not covered: if the
+   daemon's own ELF fails to start in that same moment, the daemon would
+   take the other one for its job.
+
+   Everything that goes through the daemon is queued and cannot collide;
+   the gap is only for ELFs sent straight to the loader's port, which the
+   daemon neither sees nor controls. In this project that is `make deploy`
+   alone. Telling the processes apart by their sockets is not possible on
+   the console (probe 12). The way to close the gap for good is for the
+   daemon to load ELFs itself, so that a job is its own child with a known
+   pid; that means carrying an ELF loader, which is firmware-specific
+   code, and is left for when native jobs become the main use (phase 6).
 2. **Scripts run inside the daemon, not as a separate ELF.** The first
    design had a standalone interpreter ELF in `/data/`. Embedding QuickJS in
    the daemon instead gives what the loader path cannot: a real exit code,
@@ -233,8 +243,8 @@ In suggested order:
    daemon 0.4.0 and validated on the console (decision 1): exit codes,
    128 + signal for a job ended by a signal, kill on timeout and when the
    client disconnects. Left open: being sure that a new child of the
-   loader is the daemon's own job when someone else uses the loader at the
-   same moment.
+   loader is the daemon's own job when someone else uses the loader
+   directly at the same moment (decision 1 says what that takes).
 3. **Start the daemon automatically.** Today it is sent by hand after each
    jailbreak. Depends on what the jailbreak offers for autoload; to be
    looked at with the console on.
