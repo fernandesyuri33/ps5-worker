@@ -56,6 +56,11 @@
 
      PS5D_STATUS_RESP  UTF-8 JSON object. A value is null when the console
                        did not provide it. Keys: version, quickjs, pid, uptime_s, ncpu,
+                       ncpu_usable (CPUs that jobs may run on), fast_slots
+                       (script jobs that get full-speed CPUs at a time; the
+                       jobs beyond that run on whatever CPU is free, which
+                       may be a slow one; null when the CPUs are alike),
+                       fast_slots_busy,
                        cpu_temp_c, soc_temp_c, cpu_freq_mhz, load (array of
                        3), mem_total, mem_free (bytes), conns_active,
                        jobs_active, jobs_total. On the console mem_total and
@@ -66,7 +71,7 @@
 
 #pragma once
 
-#define PS5D_VERSION "0.2.0"
+#define PS5D_VERSION "0.3.0"
 
 #define PS5D_PORT 9078
 #define PS5D_LOADER_PORT 9021

@@ -19,19 +19,18 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | Phase | What | State |
 |---|---|---|
 | 0 | Probes: what the console lets a payload do | Done |
-| 1 | Job daemon: ELF jobs, upload, status | Done, **validated on the console** |
-| 2 | JavaScript jobs (QuickJS inside the daemon) | Done on the PC, **not yet run on the console** |
-| 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_status` | Done on the PC, **not yet run against the console** |
-| 4 | Console validation of phases 2 and 3 | **Next.** One command, needs the console on |
-| 5 | Practical for daily use: get files back, control ELF jobs, autostart | Not started; one probe ready |
+| 1 | Job daemon: ELF jobs, upload, status | Done, validated on the console |
+| 2 | JavaScript jobs (QuickJS inside the daemon) | Done, validated on the console |
+| 3 | MCP server: `ps5_run`, `ps5_upload`, `ps5_status` | Done, validated against the console |
+| 4 | Console validation of phases 2 and 3 | Done on 2026-12-24, except a run from an agent session (see phase 4) |
+| 5 | Practical for daily use: get files back, control ELF jobs, autostart | **Next.** Not started; the probe for ELF job control passed |
 | 6 | Real compute: native-speed jobs | Not started |
 
-Phases 0 to 3 are the original scope of the project. Phase 4 is what stands
-between the current state and agents actually using the console. Phases 5
-and 6 are what turns a working pipeline into something worth using; details
-are under "Phases" below.
+Phases 0 to 4 are the original scope of the project: agents can use the
+console. Phases 5 and 6 are what turns a working pipeline into something
+worth using; details are under "Phases" below.
 
-## What it does once phase 4 passes
+## What it does today
 
 An agent gets a tool that runs JavaScript on the PS5 and returns what the
 script printed. It is an isolated compute sandbox, not a general-purpose
@@ -41,7 +40,9 @@ Works:
 - **Running agent-written code away from the PC.** A script has no network
   and sees only `/data/` on the console.
 - **Pure computation, in parallel.** Each job is single-threaded; an agent
-  can run up to 16 at once, each with up to 4 GiB (1 GiB by default).
+  can run up to 16 at once, each with up to 4 GiB (1 GiB by default). The
+  console's CPUs are not alike, so parallel jobs do not scale evenly: see
+  the figures below.
 - **Processing files.** Upload data with `ps5_upload`, read it in a script,
   print the result.
 - **Native code.** An ELF built on the PC with ps5-payload-sdk runs at full
@@ -55,53 +56,39 @@ Does not work:
 - No GPU.
 
 Speed, honestly: QuickJS is an interpreter with no JIT, typically tens of
-times slower than Node on numeric loops. For reference, a 30-million-
-iteration `Math.sqrt` loop took about 2.9 s under QuickJS on the PC (while
-the PC was busy with other work); the console figure is printed by
-`make console-test`. Expect a JavaScript job on the PS5 to be slower than
-the same code under Node on the PC. What phases 0 to 4 buy is isolation,
+times slower than Node on numeric loops. Measured on the console (firmware
+14.10, at the home screen), with a 30-million-iteration `Math.sqrt` loop as
+the job:
+
+| Jobs at once | Work done, against one job alone | Slowest job |
+|---|---|---|
+| 1 | 1 (3.3 to 3.4 s for the loop) | |
+| 4 | 2.8 to 3.2 times | 0.68 to 0.78 of a job alone |
+| 8 | 4.5 to 4.7 times | 0.31 |
+| 16 | 6.5 to 6.6 times | 0.20 |
+
+The same loop took about 2.9 s under QuickJS on the PC (while the PC was
+busy with other work), so one JavaScript job on the PS5 is no faster than
+on the PC and far slower than Node. What phases 0 to 4 buy is isolation,
 parallelism and keeping the PC free. Raw compute is phase 6.
 
-## Next session with the console on
+## After each console restart
+
+The daemon does not survive a restart of the console (autostart is phase
+5):
 
 1. Switch the PS5 on, run the jailbreak, make sure the ELF loader listens
    on port 9021.
-2. Run everything that is pending, in one command:
-
-   ```bash
-   cd daemon && make console-test
-   ```
-
-   It deploys the daemon (replacing a running one), builds the probes and
-   runs `test_console.py`. Expect `all passed`. What it covers that has
-   never run on the console:
-   - JavaScript jobs: output, UTF-8, dates, errors, top-level await
-   - script timeout, memory limit, a 512 MiB allocation, deep recursion
-   - script file access under `/data/`, reading an uploaded file
-   - 8 scripts in parallel (prints the speed-up, i.e. whether the cores
-     are really used)
-   - 8 MiB output cap, stopping a script by closing the connection
-   - ELF job timeout
-   - probe 6 output (job control, input for phase 5)
-3. Try it from an agent. `.mcp.json` registers the server for Claude Code
-   sessions started in this repository (it asks for approval once). Then
-   ask the agent to call `ps5_status` and to run something with `ps5_run`.
-   For another agent host, see "Registering the MCP server" below.
+2. `cd daemon && make deploy`, or `make console-test` to deploy and run the
+   25 console cases (under a minute; expect `all passed`).
+3. `.mcp.json` registers the MCP server for Claude Code sessions started in
+   this repository (it asks for approval once). For another agent host,
+   see "Registering the MCP server" below.
 
 If a console test fails, the daemon log is at `/data/ps5-worker/daemon.log`
 on the console; the last test prints its tail. If the daemon died, the
 tests after that point report "lost the daemon": redeploy with
 `make deploy` and look at which test was running.
-
-Risks that only the console can settle, most likely first:
-- **Worker stack size.** QuickJS assumes 1 MiB of stack; the daemon asks
-  for 4 MiB threads. If the console ignores that request, deep recursion
-  in a script would crash the daemon instead of raising `RangeError`. The
-  recursion test runs near the end for this reason.
-- **QuickJS on the console's libc.** It compiles and links; `Date`,
-  `performance.now()` and large allocations are exercised by the tests.
-- **CPU scaling.** The console idles at 800 MHz; whether it clocks up
-  under load, and how 8 parallel jobs scale, is measured by the tests.
 
 ## Decisions taken
 
@@ -131,6 +118,27 @@ Risks that only the console can settle, most likely first:
 7. **No authentication.** Anyone on the LAN who can reach port 9078 can run
    code on the console, exactly as with the loader on 9021. Acceptable on a
    home network; revisit before exposing the port anywhere else.
+8. **The daemon leaves the loader's CPU set, and up to 4 script jobs at a
+   time are kept on the loader's CPUs.** The loader confines a payload to
+   5 of the 16 CPUs, which capped parallel jobs at about 3 times one job.
+   Outside that set, 8 CPUs run at a quarter speed, the scheduler puts a
+   lone thread on one of them, and the console refuses every affinity mask
+   that is not inside the loader's five. So the daemon joins the root CPU
+   set and hands out 4 "fast slots": a job holding one pins its thread to
+   the loader's CPUs, the other jobs run wherever the scheduler puts them
+   and take a slot when one is freed. Measurements and the choice of 4 are
+   in `probes/RESULTS.md`. Consequences: jobs past the fourth may be
+   several times slower each, and the daemon now competes for CPUs the
+   loader meant to keep payloads away from, so heavy jobs may disturb a
+   game running at the same time (not tested). ELF jobs are started by the
+   loader and stay on its five CPUs.
+9. **The daemon repairs its own listening socket, and a new daemon kills
+   leftover ones.** On the console the listening socket was seen to stop
+   working with the process still alive (cause unknown, see
+   `probes/RESULTS.md`). The accept loop now detects that and listens
+   again. Ten seconds after it starts, a daemon also kills any other
+   process named `ps5d.elf`: an instance that lost its socket cannot be
+   asked to shut down over TCP.
 
 ## Phases
 
@@ -138,6 +146,9 @@ Risks that only the console can settle, most likely first:
 
 - [x] Probes 1 to 4: system info, RWX memory, threads and TCP, filesystem
 - [x] Probe 5: which load and memory figures a payload can read
+- [x] Probe 6: process list, signals and exit watch between payloads
+- [x] Probes 7 to 9: which CPUs a payload gets, how fast each is, and
+      which affinity changes the console allows
 - Results: `probes/RESULTS.md`
 
 ### Phase 1 — Job daemon (`daemon/`) — done, validated on the console
@@ -145,40 +156,51 @@ Risks that only the console can settle, most likely first:
 - [x] Wire protocol (`daemon/protocol.h`)
 - [x] exec / upload / status / shutdown, one thread per connection
 - [x] A new deploy replaces the running instance
-- [x] Native build (`make host`) and test suite (`make test`, 58 checks)
+- [x] Native build (`make host`) and test suite (`make test`, 69 checks)
 - [x] CLI client (`daemon/ps5ctl.py`)
 - [x] Validated on the PS5: status, exec, upload, path rejection, redeploy
+- [x] Recovers when the listening socket stops working; removes leftover
+      instances
 
-### Phase 2 — Script jobs (QuickJS in the daemon) — done on the PC
+### Phase 2 — Script jobs (QuickJS in the daemon) — done, validated on the console
 
 - [x] QuickJS-ng 0.19.0 vendored under `vendor/quickjs/` (unmodified)
 - [x] `PS5D_SCRIPT` message: run JS with a timeout and a memory cap
 - [x] Script API: `console.log`/`print`, `ps5.readFile`, `ps5.readFileBytes`, `ps5.writeFile`
 - [x] Tests on the PC against the native build
 - [x] Cross-compiles and links for the PS5
+- [x] CPU placement on the console: fast slots (decision 8)
 
-### Phase 3 — MCP server (`mcp-server/`) — done on the PC
+### Phase 3 — MCP server (`mcp-server/`) — done, validated against the console
 
 - [x] TCP client for the wire protocol (`src/protocol.ts`)
 - [x] Tools: `ps5_run` (JS source or local ELF), `ps5_upload`, `ps5_status`
 - [x] End-to-end tests on the PC: MCP client → server → native daemon (`npm test`, 17 tests)
 - [x] Registration for Claude Code (`.mcp.json`)
 
-### Phase 4 — Console validation — next, needs the console on
+### Phase 4 — Console validation — done, one check left
 
-Steps are in "Next session with the console on" above.
+Run on 2026-12-24 with daemon 0.3.0; figures in `probes/RESULTS.md`.
 
-- [ ] `make console-test` passes (script jobs on the real hardware)
-- [ ] An agent calls `ps5_status` and `ps5_run` through the MCP server
-- [ ] Record the measured figures (single-job time, 8-job speed-up, CPU
-      frequency under load) and the probe 6 output in `probes/RESULTS.md`
-- [ ] Fix whatever the console disagrees with; the likely candidates are
-      listed under "Risks that only the console can settle"
+- [x] `make console-test` passes: 25 cases, script jobs on the real
+      hardware
+- [x] An MCP client drives `ps5_status`, `ps5_upload` and `ps5_run`
+      (script and ELF) through the MCP server against the console
+- [ ] The same from an agent session with the server registered through
+      `.mcp.json`. Not done: the session that did the validation did not
+      have the server loaded.
+- [x] Measured figures and the probe 6 output recorded
+- [x] Fixed what the console disagreed with:
+  - Parallel jobs were capped at about 3 times one job, because the loader
+    confines payloads to 5 CPUs (decision 8).
+  - A daemon could lose its listening socket and spin (decision 9).
 
-Done when an agent can run a script on the console and the daemon survives
-the whole test run.
+The three risks listed before the run did not materialise: worker threads
+have enough stack (runaway recursion raises `RangeError`), QuickJS works
+on the console's libc, and the reported clock stays at 800 MHz under load
+(the CPUs differ in speed instead, see decision 8).
 
-### Phase 5 — Practical for daily use — not started
+### Phase 5 — Practical for daily use — next, not started
 
 In suggested order:
 
@@ -187,12 +209,12 @@ In suggested order:
    daemon, one more tool. Needs no new knowledge of the console.
 2. **Control ELF jobs: kill on timeout, report the exit code.** Today a
    runaway ELF job can only be stopped by restarting the console. Needs
-   the job's pid. Idea, unverified: an ELF job is a new child of the
-   loader, and the loader is also the daemon's parent, so the job can be
-   found in the process list, watched with kqueue `EVFILT_PROC` for its
-   exit status, and killed on timeout. Probe 6 (`probes/p6_jobctl.c`)
-   checks each assumption and runs as part of phase 4. Implement only if
-   the probe says all three work.
+   the job's pid. An ELF job is a new child of the loader, and the loader
+   is also the daemon's parent, so the job can be found in the process
+   list, watched with kqueue `EVFILT_PROC` for its exit status, and killed
+   on timeout. Probe 6 confirmed all three on the console, so this can be
+   built. Open point: telling the daemon's own job apart from an ELF that
+   someone else sent to the loader at the same moment.
 3. **Start the daemon automatically.** Today it is sent by hand after each
    jailbreak. Depends on what the jailbreak offers for autoload; to be
    looked at with the console on.
@@ -200,12 +222,24 @@ In suggested order:
    ends, so a long job looks dead until it finishes.
 5. **More script API**, only if agents ask for it: directory listing,
    timers.
+6. **Answer `status` when all 16 connections are taken.** With 16 jobs
+   running, a status call is refused as busy, so an agent cannot look at
+   the console exactly when it is working hardest.
+7. **Find out why the listening socket dies** (decision 9). The daemon
+   recovers, but the trigger is unknown.
+8. **Look into the slow CPUs.** CPUs 0 to 7 run at a quarter speed at the
+   home screen, and CPUs 8, 10 and 12 are fast but cannot be asked for.
+   Whether that changes while a game runs, and what the `sceKernel*Cpumode*`
+   functions do, is unknown. Nothing here was tried: changing a system-wide
+   CPU mode is not something to do blindly.
 
 ### Phase 6 — Real compute — not started
 
 The goal is jobs that run at native speed, so that sending work to the
-console is faster than running it on the PC. Candidates, cheapest first;
-pick after phase 4 shows how the console performs:
+console is faster than running it on the PC. Phase 4 showed what there is
+to gain: one QuickJS job on the console is about as fast as QuickJS on the
+PC, and 16 of them do about 6.5 times the work of one. Candidates, cheapest
+first:
 
 - **C jobs.** The agent sends C source; the MCP server compiles it on the
   PC with the SDK already in `vendor/` and runs the ELF through the

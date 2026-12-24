@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -80,7 +81,8 @@ def fake_loader():
 
 def start_daemon(loader_port=LPORT):
     """Start a daemon and wait until this very process answers a status call."""
-    env = dict(os.environ, PS5D_PORT=str(DPORT), PS5D_LOADER_PORT=str(loader_port), PS5D_ROOT=ROOT)
+    env = dict(os.environ, PS5D_PORT=str(DPORT), PS5D_LOADER_PORT=str(loader_port), PS5D_ROOT=ROOT,
+               PS5D_FAST_SLOTS="2")
     log = open(os.path.join(TMP, "daemon.log"), "ab")
     proc = subprocess.Popen([BIN], env=env, stdout=log, stderr=log)
     daemons.append(proc)
@@ -148,7 +150,8 @@ class Conn:
 
 def test_status():
     st = status()
-    check("status", st["version"] and st["ncpu"] > 0 and st["jobs_total"] == 0 and st["quickjs"], st)
+    check("status", st["version"] and st["ncpu"] > 0 and st["ncpu_usable"] > 0
+          and st["jobs_total"] == 0 and st["quickjs"], st)
 
 
 def test_exec():
@@ -234,8 +237,13 @@ def test_framing():
     conn.close()
 
     socks = [socket.create_connection((HOST, DPORT)) for _ in range(16)]
-    time.sleep(0.3)
-    t, b = req(c.STATUS)
+    # The daemon accepts them one by one; ask until all 16 are counted.
+    deadline = time.time() + 10
+    while True:
+        t, b = req(c.STATUS)
+        if t == c.ERROR or time.time() > deadline:
+            break
+        time.sleep(0.1)
     check("a 17th connection is refused as busy", t == c.ERROR and b"busy" in b, (t, b))
     [s.close() for s in socks]
     time.sleep(0.5)
@@ -403,6 +411,86 @@ def test_script():
     check("script rejects a short payload", t == c.ERROR, (t, b))
 
 
+def test_fast_slots():
+    # The PC has no slow CPUs; PS5D_FAST_SLOTS makes the daemon keep the books anyway.
+    spin = struct.pack(">II", 60000, 0) + b"for (;;) {}"
+
+    def wait_for(pred, seconds=8):
+        deadline = time.time() + seconds
+        while True:
+            st = status()
+            if pred(st) or time.time() > deadline:
+                return st
+            time.sleep(0.05)
+
+    def start(conn, jobs):
+        conn.send(c.SCRIPT, spin)
+        return wait_for(lambda s: s["jobs_active"] == jobs)
+
+    st = status()
+    check("status reports the fast slots", st["fast_slots"] == 2 and st["fast_slots_busy"] == 0, st)
+
+    a, b, x = Conn(), Conn(), Conn()
+    start(a, 1)
+    st = start(b, 2)
+    check("the first jobs take the fast slots", st["fast_slots_busy"] == 2, st)
+    start(x, 3)
+    time.sleep(0.7)  # longer than the interval at which a job asks for a slot
+    st = status()
+    check("a third job runs without one", st["jobs_active"] == 3 and st["fast_slots_busy"] == 2, st)
+    a.close()
+    st = wait_for(lambda s: s["jobs_active"] == 2 and s["fast_slots_busy"] == 2)
+    check("it takes the slot that a finished job frees", st["jobs_active"] == 2 and st["fast_slots_busy"] == 2, st)
+    b.close()
+    x.close()
+    st = wait_for(lambda s: s["jobs_active"] == 0)
+    check("the slots are free once the jobs end", st["fast_slots_busy"] == 0, st)
+
+    # A thread that moved to the fast CPUs cannot move back, so its
+    # connection counts as fast for every later job, slot or no slot.
+    keep = Conn()
+    t, body = keep.rr(c.SCRIPT, struct.pack(">II", 5000, 0) + b"print(1)")
+    a, b = Conn(), Conn()
+    start(a, 1)
+    start(b, 2)
+    st = start(keep, 3)
+    check("a connection already on the fast CPUs stays counted there",
+          t == c.RESULT and st["jobs_active"] == 3 and st["fast_slots_busy"] == 3, st)
+    for conn in (a, b, keep):
+        conn.close()
+    st = wait_for(lambda s: s["jobs_active"] == 0)
+    check("and the count returns to zero", st["fast_slots_busy"] == 0, st)
+
+
+def cpu_seconds(pid):
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+
+
+def test_listener_recovery(daemon):
+    # SIGUSR1 breaks the listening socket in the PC build (see main.c).
+    for attempt in (1, 2):
+        os.kill(daemon.pid, signal.SIGUSR1)
+        deadline = time.time() + 10
+        st = None
+        while time.time() < deadline and st is None:
+            try:
+                st = status()
+            except (OSError, ConnectionError):
+                time.sleep(0.2)
+        check(f"daemon reopens a dead listening socket (round {attempt})",
+              st is not None and st["pid"] == daemon.pid, st)
+    with open(os.path.join(TMP, "daemon.log"), errors="replace") as f:
+        log = f.read()
+    check("the recovery is logged", log.count("reopening it") == 2 and log.count("listening again") == 2, log[-400:])
+
+    before = cpu_seconds(daemon.pid)
+    time.sleep(2)
+    used = cpu_seconds(daemon.pid) - before
+    check("an idle daemon does not spin", used < 0.2, used)
+
+
 def test_lifecycle(first):
     second = start_daemon()
     check("a new daemon replaces the running one", first.wait(timeout=10) == 0 and second.poll() is None)
@@ -429,6 +517,8 @@ def main():
         test_framing()
         test_upload()
         test_script()
+        test_fast_slots()
+        test_listener_recovery(first)
         check("the daemon survived every test", first.poll() is None)
         test_lifecycle(first)
     finally:

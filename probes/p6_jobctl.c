@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 int main(void) {
@@ -31,7 +32,7 @@ int main(void) {
   int total = 0, kq;
 
   printf("== p6_jobctl ==\n");
-  printf("pid=%d ppid=%d\n", me, parent);
+  printf("pid=%d ppid=%d now=%ld\n", me, parent, (long)time(NULL));
 
   if (sysctl(mib, 4, NULL, &size, NULL, 0)) {
     printf("process list size: error: %s\n", strerror(errno));
@@ -53,8 +54,10 @@ int main(void) {
     p += ki->ki_structsize;
     total++;
     if (ki->ki_pid == parent || ki->ki_ppid == parent) {
-      printf("  pid=%-6d ppid=%-6d comm=%s%s\n", ki->ki_pid, ki->ki_ppid,
-             ki->ki_comm, ki->ki_pid == me ? "  (this probe)" : "");
+      printf("  pid=%-6d ppid=%-6d started=%-11ld cpu=%8.1fs comm=%s%s\n",
+             ki->ki_pid, ki->ki_ppid, (long)ki->ki_start.tv_sec,
+             ki->ki_runtime / 1e6, ki->ki_comm,
+             ki->ki_pid == me ? "  (this probe)" : "");
       if (ki->ki_ppid == parent && ki->ki_pid != me && sibling < 0)
         sibling = ki->ki_pid;
     }

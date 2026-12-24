@@ -91,6 +91,7 @@ test("ps5_status describes the daemon", async () => {
   assert.equal(res.isError, false);
   assert.match(res.text, /daemon: ps5d \d+\.\d+\.\d+ at 127\.0\.0\.1:19178/);
   assert.match(res.text, /script engine: QuickJS/);
+  assert.match(res.text, /cpu: \d+ threads \(\d+ usable by jobs\)/);
   assert.match(res.text, /jobs: 0 running/);
 });
 

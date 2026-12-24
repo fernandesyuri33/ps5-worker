@@ -71,7 +71,7 @@ function formatJob(result: JobResult, timeoutS: number): string {
 const gib = (bytes: number | null) => (bytes === null ? "unknown" : `${(bytes / 2 ** 30).toFixed(2)} GiB`);
 const orUnknown = (v: number | null, unit: string) => (v === null ? "unknown" : `${v}${unit}`);
 
-const server = new McpServer({ name: "ps5-worker", version: "0.2.0" });
+const server = new McpServer({ name: "ps5-worker", version: "0.3.0" });
 
 server.registerTool(
   "ps5_run",
@@ -90,8 +90,10 @@ server.registerTool(
       "  ps5.writeFile(path, data)       data: string, ArrayBuffer or typed array",
       "Top-level await works. There are no timers (setTimeout), no network, no imports and no",
       "Node.js APIs. A script is single-threaded; to use more cores, call this tool several times in",
-      "parallel (up to 16 jobs at once). Exit code 0 = finished, 1 = uncaught error (shown in the",
-      "output), 124 = timed out.",
+      "parallel (up to 16 jobs at once). The console's cores are not alike: only a few jobs at a time",
+      "get full-speed cores (ps5_status says how many), and the jobs beyond that still add throughput",
+      "but may each run several times slower. Exit code 0 = finished, 1 = uncaught error (shown in",
+      "the output), 124 = timed out.",
       "",
       "`elf_path`: path on this PC of an ELF built with ps5-payload-sdk. It runs as its own process",
       "on the console. ELF jobs report no exit code, and one that times out keeps running on the",
@@ -181,7 +183,12 @@ server.registerTool(
         [
           `daemon: ps5d ${st.version} at ${ep.host}:${ep.port}, up ${st.uptime_s} s`,
           `script engine: QuickJS ${st.quickjs}`,
-          `cpu: ${orUnknown(st.ncpu, " threads")}, ${orUnknown(st.cpu_freq_mhz, " MHz")}`,
+          `cpu: ${orUnknown(st.ncpu, " threads")} (${orUnknown(st.ncpu_usable, "")} usable by jobs), ${orUnknown(st.cpu_freq_mhz, " MHz")}`,
+          ...(st.fast_slots === null
+            ? []
+            : [
+                `full-speed job slots: ${st.fast_slots} (${st.fast_slots_busy ?? 0} busy); script jobs beyond that run on whatever core is free, often a slower one`,
+              ]),
           `temperature: cpu ${orUnknown(st.cpu_temp_c, " °C")}, soc ${orUnknown(st.soc_temp_c, " °C")}`,
           `memory available to jobs: ${gib(st.mem_free)} of ${gib(st.mem_total)}`,
           `jobs: ${st.jobs_active} running, ${st.jobs_total} since the daemon started`,

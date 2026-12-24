@@ -1,6 +1,6 @@
 {
   "name": "ps5-worker-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP server that sends jobs to the PS5 job daemon",
   "license": "GPL-3.0-or-later",
   "private": true,

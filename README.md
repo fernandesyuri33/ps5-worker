@@ -17,23 +17,24 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 - **The MCP server** runs on the PC and gives agents three tools:
   `ps5_run`, `ps5_upload` and `ps5_status`.
 
-**Status: early.** The daemon's ELF, upload and status paths are validated
-on a console. JavaScript jobs and the MCP server pass their tests on the PC
-but have not yet run against a console. [ROADMAP.md](ROADMAP.md) has the
-phases, what works today, the design decisions and what comes next.
+**Status: early, and working.** The daemon, JavaScript jobs and the MCP
+server are validated on a console (firmware 14.10). [ROADMAP.md](ROADMAP.md)
+has the phases, what works today, the design decisions and what comes next;
+[probes/RESULTS.md](probes/RESULTS.md) has what was measured.
 
 ## What it is for
 
 - Running agent-written code away from your PC: a script has no network
   and sees only `/data/` on the console.
 - Pure computation in parallel: up to 16 jobs at once, each with up to
-  4 GiB of memory.
+  4 GiB of memory. On the console tested, 4 jobs at a time get full-speed
+  cores and 16 jobs together do about 6.5 times the work of one.
 - Processing files you upload to the console.
 
 It is not a general-purpose computer: scripts have no network, no `npm`
 packages and no Node.js APIs, and QuickJS is an interpreter, so a single
 job is slower than the same code under Node on a desktop. See "What it does
-once phase 4 passes" in the roadmap for the full picture.
+today" in the roadmap for the full picture.
 
 ## Scope
 

@@ -25,7 +25,7 @@ import ps5ctl as c
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROBES = os.path.join(HERE, "..", "probes")
 TEST_DIR = "/data/ps5-worker/test/"
-EXPECTED_VERSION = "0.2.0"
+EXPECTED_VERSION = "0.3.0"
 
 HOST = None
 PORT = None
@@ -119,8 +119,8 @@ def main():
     def _():
         st = status()
         info(json.dumps(st))
-        return expect(st["version"] == EXPECTED_VERSION and st["ncpu"] == 16 and st["cpu_temp_c"] is not None
-                      and st["mem_free"] is not None and st["quickjs"], st)
+        return expect(st["version"] == EXPECTED_VERSION and st["ncpu"] == 16 and st["ncpu_usable"] == 16 and st["fast_slots"] == 4
+                      and st["cpu_temp_c"] is not None and st["mem_free"] is not None and st["quickjs"], st)
 
     @case("script: prints text, JSON and UTF-8")
     def _():
@@ -196,23 +196,93 @@ def main():
         t, b = upload("/system/ps5-worker-test", b"x")
         return expect(t == c.ERROR and b"inside /data/" in b, (t, b))
 
-    @case("script: 8 jobs in parallel")
-    def _():
-        results = [None] * 8
+    # Each job counts how much work it gets done in a fixed time, so the
+    # sum is a throughput and slow CPUs do not hide behind a finish time.
+    WORK = ("const t0 = Date.now(); let n = 0, s = 0;"
+            "while (Date.now() - t0 < 4000) { for (let i = 0; i < 20000; i++) s += Math.sqrt(i); n++; }"
+            "print(n)")
+    alone = [None]
+
+    def throughput(n, with_status=True):
+        """Run n timed jobs at once; returns each job's work, and a status taken mid-run."""
+        results = [None] * n
 
         def job(i):
-            results[i] = js(f"let s = 0; for (let i = 0; i < 3e7; i++) s += Math.sqrt(i); print({i}, Math.round(s))")
+            try:
+                results[i] = js(WORK, timeout_ms=60000)
+            except (OSError, RuntimeError) as e:
+                results[i] = (0, -1, str(e))
 
-        t0 = time.time()
-        threads = [threading.Thread(target=job, args=(i,)) for i in range(8)]
+        threads = [threading.Thread(target=job, args=(i,)) for i in range(n)]
         [th.start() for th in threads]
+        time.sleep(2)
+        # A status call is a connection too, and 16 jobs leave none free.
+        mid = status() if with_status else None
         [th.join() for th in threads]
-        total_ms = (time.time() - t0) * 1000
-        if single_ms[0]:
-            info(f"8 jobs in {total_ms:.0f} ms; one job alone took {single_ms[0]:.0f} ms "
-                 f"(speed-up {8 * single_ms[0] / total_ms:.1f}x)")
-        ok = all(r and r[1] == 0 and r[2] == f"{i} 109544508762\n" for i, r in enumerate(results))
-        return expect(ok, results)
+        if not all(r and r[1] == 0 for r in results):
+            return None, (mid, results)
+        return sorted(int(r[2]) for r in results), mid
+
+    def report(work):
+        total = sum(work)
+        info(f"{len(work)} jobs: {total / alone[0]:.1f}x the work of one job alone; "
+             f"slowest job {work[0] / alone[0]:.2f}x, fastest {work[-1] / alone[0]:.2f}x")
+        return total / alone[0], work[0] / alone[0]
+
+    @case("script: a job alone gets a fast CPU")
+    def _():
+        work, mid = throughput(1)
+        if not work:
+            return expect(False, mid)
+        alone[0] = work[0]
+        info(f"one job alone: {work[0]} units in 4 s; 3e7 iterations took {single_ms[0]:.0f} ms")
+        # On a slow CPU the 3e7 loop takes about 10 s, on a fast one about 3.3 s.
+        return expect(mid["fast_slots_busy"] == 1 and single_ms[0] < 5500, (mid, single_ms[0]))
+
+    @case("script: 4 jobs in parallel all get fast CPUs")
+    def _():
+        work, mid = throughput(4)
+        if not work or not alone[0]:
+            return expect(False, (work, mid))
+        total, slowest = report(work)
+        return expect(mid["fast_slots_busy"] == 4 and total > 2.2 and slowest > 0.45, (work, mid))
+
+    @case("script: 8 jobs in parallel")
+    def _():
+        work, mid = throughput(8)
+        if not work or not alone[0]:
+            return expect(False, (work, mid))
+        total, slowest = report(work)
+        return expect(mid["jobs_active"] == 8 and mid["fast_slots_busy"] == 4 and total > 3.2, (work, mid))
+
+    @case("script: 16 jobs in parallel use the slower CPUs too")
+    def _():
+        work, mid = throughput(16, with_status=False)
+        if not work or not alone[0]:
+            return expect(False, (work, mid))
+        total, slowest = report(work)
+        return expect(total > 5, work)
+
+    @case("script: a job without a fast slot takes one when it is freed")
+    def _():
+        # Five jobs: four short ones take the slots, the long one starts on any CPU.
+        short = WORK.replace("4000", "1500")
+        threads = [threading.Thread(target=js, args=(short,)) for _ in range(4)]
+        [th.start() for th in threads]
+        time.sleep(0.5)
+        before = status()
+        result = [None]
+        long_job = threading.Thread(target=lambda: result.__setitem__(0, js(WORK, timeout_ms=60000)))
+        long_job.start()
+        [th.join() for th in threads]
+        time.sleep(1)
+        after = status()
+        long_job.join()
+        ok = (before["fast_slots_busy"] == 4 and after["jobs_active"] == 1 and after["fast_slots_busy"] == 1
+              and result[0] and result[0][1] == 0)
+        if ok and alone[0]:
+            info(f"the late job did {int(result[0][2]) / alone[0]:.2f}x the work of a job alone")
+        return expect(ok, (before, after, result[0]))
 
     @case("script: output is cut at 8 MiB")
     def _():

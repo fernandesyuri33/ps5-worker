@@ -34,8 +34,12 @@
 #include <sys/types.h>
 
 #ifdef __PROSPERO__
+#include <sys/param.h>
+#include <sys/cpuset.h>
+#include <sys/proc.h>
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
+#include <sys/user.h>
 
 long sceKernelGetCpuFrequency(void);
 int sceKernelGetCpuTemperature(int *);
@@ -52,17 +56,21 @@ int sceKernelConfiguredFlexibleMemorySize(size_t *);
 #define CONN_STACK_SIZE (4 * 1024 * 1024)
 #define LOG_DIR "/data/ps5-worker"
 #define LOG_FILE LOG_DIR "/daemon.log"
+#define PROC_NAME "ps5d.elf"
 
 static const char *g_root = "/data/"; /* uploads must land under this */
 static int g_port = PS5D_PORT;
 static int g_loader_port = PS5D_LOADER_PORT;
 
 static volatile int g_stop;
+static volatile int g_srv = -1; /* listening socket */
 static time_t g_started;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_conns;
 static int g_jobs_active;
+static int g_fast_slots; /* jobs that get the fast CPUs; 0: CPUs are alike */
+static int g_fast_busy;
 static unsigned long g_jobs_total;
 static unsigned long g_tmp_seq;
 
@@ -398,13 +406,126 @@ static int handle_exec(int cfd, uint32_t len) {
   return rc;
 }
 
-/* -------------------------------------------------------------- script */
+/* ------------------------------------------------------- cpu placement */
 
-static int script_cancelled(void *arg) {
-  return client_gone(*(int *)arg);
+/* The console's CPUs are not alike (probes 7 to 9, firmware 14.10). The
+   five that the ELF loader gives a payload run at full speed. Joining the
+   root CPU set adds the other eleven, but eight of those run at a quarter
+   of the speed, the scheduler puts a lone thread on one of them, and the
+   only mask a thread may ask for is a subset of the loader's five.
+
+   So the daemon joins the root set and hands out "fast slots". A job that
+   holds one narrows its thread to the loader's CPUs; the others run
+   wherever the scheduler puts them and take a slot when one is freed. A
+   thread cannot widen its mask again, so a connection whose thread was
+   narrowed counts as fast for every later job. */
+
+#ifdef __PROSPERO__
+/* The kernel takes CPU masks of exactly 8 bytes, not the SDK's cpuset_t. */
+#define CPU_MASK_SIZE sizeof(uint64_t)
+
+static uint64_t g_fast_mask;
+
+static uint64_t process_cpu_mask(void) {
+  uint64_t mask = 0;
+
+  if (cpuset_getaffinity(CPU_LEVEL_WHICH, CPU_WHICH_PID, -1, CPU_MASK_SIZE,
+                         (cpuset_t *)&mask))
+    return 0;
+  return mask;
 }
 
-static int handle_script(int cfd, uint32_t len) {
+/* Number of CPUs this process may run on, or -1. */
+static int usable_cpus(void) {
+  uint64_t mask = process_cpu_mask();
+
+  return mask ? __builtin_popcountll(mask) : -1;
+}
+
+/* Call before any thread exists, so that they all inherit the result. */
+static void setup_cpus(void) {
+  uint64_t loader_mask = process_cpu_mask();
+  int given = __builtin_popcountll(loader_mask);
+  cpusetid_t root;
+  int usable;
+
+  if (!loader_mask) {
+    logmsg("cannot read the cpu mask (%s); leaving the cpus alone", strerror(errno));
+    return;
+  }
+  if (cpuset_getid(CPU_LEVEL_ROOT, CPU_WHICH_PID, -1, &root) ||
+      cpuset_setid(CPU_WHICH_PID, -1, root)) {
+    logmsg("could not join the root cpu set (%s); jobs stay on %d cpus",
+           strerror(errno), given);
+    return;
+  }
+  usable = usable_cpus();
+  if (usable <= given) {
+    logmsg("cpus usable by jobs: %d", usable);
+    return;
+  }
+  /* One of the loader's CPUs is left to the system and the other payloads
+     that live there: a job on each of them gains nothing (probe 9). */
+  g_fast_mask = loader_mask;
+  g_fast_slots = given > 1 ? given - 1 : 1;
+  logmsg("cpus usable by jobs: %d (the loader gave %d); %d jobs at a time "
+         "get the loader's cpus",
+         usable, given, g_fast_slots);
+}
+#endif
+
+struct script_job {
+  int cfd;
+  int *narrowed; /* the connection's thread is confined to the fast CPUs */
+  int has_slot;
+};
+
+/* Takes a fast slot for the job if one is free, or in any case if force. */
+static void fast_slot_take(struct script_job *sj, int force) {
+  int taken = 0;
+
+  if (!g_fast_slots || sj->has_slot) return;
+  pthread_mutex_lock(&g_lock);
+  if (force || g_fast_busy < g_fast_slots) {
+    g_fast_busy++;
+    taken = 1;
+  }
+  pthread_mutex_unlock(&g_lock);
+  if (!taken) return;
+
+  sj->has_slot = 1;
+  if (*sj->narrowed) return;
+  *sj->narrowed = 1;
+#ifdef __PROSPERO__
+  if (cpuset_setaffinity(CPU_LEVEL_WHICH, CPU_WHICH_TID, -1, CPU_MASK_SIZE,
+                         (cpuset_t *)&g_fast_mask))
+    logmsg("script: could not move to the fast cpus: %s", strerror(errno));
+#endif
+}
+
+static void fast_slot_release(struct script_job *sj) {
+  if (!sj->has_slot) return;
+  pthread_mutex_lock(&g_lock);
+  g_fast_busy--;
+  pthread_mutex_unlock(&g_lock);
+  sj->has_slot = 0;
+}
+
+/* -------------------------------------------------------------- script */
+
+/* Polled a few times a second while a script runs. */
+static int script_cancelled(void *arg) {
+  struct script_job *sj = arg;
+
+  if (g_fast_slots && !sj->has_slot) {
+    fast_slot_take(sj, 0);
+    if (sj->has_slot) logmsg("script: moved to the fast cpus");
+  }
+  return client_gone(sj->cfd);
+}
+
+static int handle_script(int cfd, uint32_t len, int *narrowed) {
+  struct script_job sj = {.cfd = cfd, .narrowed = narrowed};
   uint8_t head[8];
   struct script_opts opts = {0};
   struct script_outcome res;
@@ -427,7 +548,7 @@ static int handle_script(int cfd, uint32_t len) {
   if (mem_mb > PS5D_SCRIPT_MEM_MAX_MB) mem_mb = PS5D_SCRIPT_MEM_MAX_MB;
   opts.mem_limit = (size_t)mem_mb << 20;
   opts.cancelled = script_cancelled;
-  opts.cancel_arg = &cfd;
+  opts.cancel_arg = &sj;
 
   if (src_len > PS5D_MAX_SCRIPT) {
     if (discard(cfd, src_len)) return -1;
@@ -446,10 +567,13 @@ static int handle_script(int cfd, uint32_t len) {
   src[src_len] = '\0';
 
   job_begin();
+  fast_slot_take(&sj, *narrowed);
   started = ps5d_now_ms();
-  logmsg("script: started, source=%u bytes, timeout=%u ms, memory=%u MiB",
-         src_len, opts.timeout_ms, mem_mb);
+  logmsg("script: started, source=%u bytes, timeout=%u ms, memory=%u MiB%s",
+         src_len, opts.timeout_ms, mem_mb,
+         !g_fast_slots ? "" : sj.has_slot ? ", fast cpus" : ", any cpu");
   script_run(src, src_len, &opts, &out, &res);
+  fast_slot_release(&sj);
   job_end();
   free(src);
 
@@ -585,9 +709,40 @@ static int handle_upload(int cfd, uint32_t len) {
 
 /* -------------------------------------------------------------- status */
 
+#ifdef __PROSPERO__
+/* A daemon whose listening socket died cannot be asked to shut down over
+   TCP, and it would sit there holding a CPU set and memory. Shortly after
+   start, kill any other process that carries our name. The delay lets a
+   predecessor that was asked politely finish its replies and exit. */
+static void *reap_stale_instances(void *arg) {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+  size_t size = 0;
+  char *buf, *p;
+
+  (void)arg;
+  sleep(10);
+  if (sysctl(mib, 4, NULL, &size, NULL, 0)) return NULL;
+  size += size / 4;
+  if (!(buf = malloc(size))) return NULL;
+  if (!sysctl(mib, 4, buf, &size, NULL, 0)) {
+    for (p = buf; p < buf + size;) {
+      struct kinfo_proc *ki = (struct kinfo_proc *)p;
+      if (ki->ki_structsize <= 0) break;
+      p += ki->ki_structsize;
+      if (ki->ki_pid != getpid() && !strcmp(ki->ki_comm, PROC_NAME)) {
+        logmsg("killing stale daemon, pid %d: %s", ki->ki_pid,
+               kill(ki->ki_pid, SIGKILL) ? strerror(errno) : "done");
+      }
+    }
+  }
+  free(buf);
+  return NULL;
+}
+#endif
+
 struct sysinfo {
-  int ncpu, cpu_temp, soc_temp, cpu_freq_mhz;
-  int has_ncpu, has_cpu_temp, has_soc_temp, has_cpu_freq, has_load;
+  int ncpu, ncpu_usable, cpu_temp, soc_temp, cpu_freq_mhz;
+  int has_ncpu, has_ncpu_usable, has_cpu_temp, has_soc_temp, has_cpu_freq, has_load;
   int has_mem_total, has_mem_free;
   double load[3];
   uint64_t mem_total, mem_free;
@@ -608,6 +763,11 @@ static void read_sysinfo(struct sysinfo *si) {
     if (!sysctlbyname("hw.ncpu", &v, &len, NULL, 0)) {
       si->ncpu = v;
       si->has_ncpu = 1;
+    }
+    v = usable_cpus();
+    if (v > 0) {
+      si->ncpu_usable = v;
+      si->has_ncpu_usable = 1;
     }
     if (!sceKernelGetCpuTemperature(&v)) {
       si->cpu_temp = v;
@@ -642,8 +802,8 @@ static void read_sysinfo(struct sysinfo *si) {
     long avail = sysconf(_SC_AVPHYS_PAGES);
 
     if (n > 0) {
-      si->ncpu = (int)n;
-      si->has_ncpu = 1;
+      si->ncpu = si->ncpu_usable = (int)n;
+      si->has_ncpu = si->has_ncpu_usable = 1;
     }
     if (page > 0 && total > 0) {
       si->mem_total = (uint64_t)total * page;
@@ -669,7 +829,7 @@ static int handle_status(int cfd, uint32_t len) {
   struct sysinfo si;
   char js[1024];
   size_t off = 0;
-  int conns, jobs_active;
+  int conns, jobs_active, fast_busy;
   unsigned long jobs_total;
 
   if (discard(cfd, len)) return -1;
@@ -679,6 +839,7 @@ static int handle_status(int cfd, uint32_t len) {
   conns = g_conns;
   jobs_active = g_jobs_active;
   jobs_total = g_jobs_total;
+  fast_busy = g_fast_busy;
   pthread_mutex_unlock(&g_lock);
 
   off += snprintf(js + off, sizeof(js) - off,
@@ -687,6 +848,9 @@ static int handle_status(int cfd, uint32_t len) {
   off = json_num(js, sizeof(js), off, "pid", 1, getpid());
   off = json_num(js, sizeof(js), off, "uptime_s", 1, (long long)(time(NULL) - g_started));
   off = json_num(js, sizeof(js), off, "ncpu", si.has_ncpu, si.ncpu);
+  off = json_num(js, sizeof(js), off, "ncpu_usable", si.has_ncpu_usable, si.ncpu_usable);
+  off = json_num(js, sizeof(js), off, "fast_slots", g_fast_slots > 0, g_fast_slots);
+  off = json_num(js, sizeof(js), off, "fast_slots_busy", g_fast_slots > 0, fast_busy);
   off = json_num(js, sizeof(js), off, "cpu_temp_c", si.has_cpu_temp, si.cpu_temp);
   off = json_num(js, sizeof(js), off, "soc_temp_c", si.has_soc_temp, si.soc_temp);
   off = json_num(js, sizeof(js), off, "cpu_freq_mhz", si.has_cpu_freq, si.cpu_freq_mhz);
@@ -708,6 +872,7 @@ static int handle_status(int cfd, uint32_t len) {
 
 static void *conn_main(void *arg) {
   int fd = (int)(intptr_t)arg;
+  int narrowed = 0; /* see "cpu placement" */
 
   for (;;) {
     uint8_t hdr[5];
@@ -727,7 +892,7 @@ static void *conn_main(void *arg) {
         rc = handle_exec(fd, len);
         break;
       case PS5D_SCRIPT:
-        rc = handle_script(fd, len);
+        rc = handle_script(fd, len, &narrowed);
         break;
       case PS5D_UPLOAD:
         rc = handle_upload(fd, len);
@@ -815,6 +980,36 @@ static int open_server(int port) {
   return -1;
 }
 
+/* Replace a listening socket that stopped working. Blocks until a new one
+   is listening or the daemon is told to stop; returns -1 in that case. */
+static int reopen_listener(int old) {
+  int fd, logged = 0;
+
+  if (old >= 0) close(old);
+  while (!g_stop) {
+    fd = try_listen(g_port);
+    if (fd >= 0) {
+      logmsg("listening again on port %d", g_port);
+      return fd;
+    }
+    if (!logged) {
+      logmsg("cannot listen on port %d yet: %s; retrying", g_port, strerror(errno));
+      logged = 1;
+    }
+    sleep(2);
+  }
+  return -1;
+}
+
+#ifndef __PROSPERO__
+/* Test hook, PC build only: SIGUSR1 breaks the listening socket the way a
+   network reset does on the console, so the tests can check recovery. */
+static void break_listener(int sig) {
+  (void)sig;
+  if (g_srv >= 0) shutdown(g_srv, SHUT_RDWR);
+}
+#endif
+
 #ifdef __PROSPERO__
 /* The loader hands its client socket to the payload as stdin/stdout/stderr.
    Point them at a log file instead, so the deploy command returns and
@@ -843,9 +1038,12 @@ int main(void) {
   struct pollfd pf;
   pthread_attr_t attr;
   const char *root;
-  int srv, i;
+  int srv, i, accept_failures = 0;
 
   signal(SIGPIPE, SIG_IGN);
+#ifndef __PROSPERO__
+  signal(SIGUSR1, break_listener);
+#endif
 
   g_port = env_int("PS5D_PORT", PS5D_PORT);
   g_loader_port = env_int("PS5D_LOADER_PORT", PS5D_LOADER_PORT);
@@ -864,12 +1062,17 @@ int main(void) {
   fflush(stdout);
 
 #ifdef __PROSPERO__
-  syscall(SYS_thr_set_name, -1, "ps5d.elf");
+  syscall(SYS_thr_set_name, -1, PROC_NAME);
   printf("log: %s\n", LOG_FILE);
   fflush(stdout);
   detach_stdio();
 #endif
   logmsg("ps5d %s started, pid %d, port %d", PS5D_VERSION, getpid(), g_port);
+#ifdef __PROSPERO__
+  setup_cpus();
+#endif
+  /* For the tests: the PC has no slow CPUs, but the books can be kept. */
+  g_fast_slots = env_int("PS5D_FAST_SLOTS", g_fast_slots);
 
   pthread_attr_init(&attr);
   pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
@@ -877,17 +1080,53 @@ int main(void) {
     logmsg("warning: could not set the worker stack size; deep recursion in a "
            "script may crash the daemon");
 
+#ifdef __PROSPERO__
+  {
+    pthread_t reaper;
+    pthread_create(&reaper, &attr, reap_stale_instances, NULL);
+  }
+#endif
+
+  g_srv = srv;
   pf.fd = srv;
   pf.events = POLLIN;
   while (!g_stop) {
     struct timeval tv = {.tv_sec = PS5D_IDLE_TIMEOUT_S, .tv_usec = 0};
     pthread_t tid;
-    int cfd, busy;
+    int cfd = -1, busy, r, broken = 0;
+    const char *why = "";
 
+    /* The listening socket can die under us: on the console it does when
+       the network is reset, for instance around rest mode. Without this
+       the loop would spin on the dead socket forever. */
     pf.revents = 0;
-    if (poll(&pf, 1, 500) <= 0) continue;
-    cfd = accept(srv, NULL, NULL);
-    if (cfd < 0) continue;
+    r = poll(&pf, 1, 500);
+    if (r == 0 || (r < 0 && errno == EINTR)) continue;
+    if (r < 0) {
+      broken = 1;
+      why = strerror(errno);
+    } else if (pf.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      broken = 1;
+      why = "socket error";
+    } else {
+      cfd = accept(srv, NULL, NULL);
+      if (cfd < 0 && errno != EINTR && ++accept_failures >= 5) {
+        broken = 1;
+        why = strerror(errno);
+      }
+    }
+    if (broken) {
+      logmsg("the listening socket stopped working (%s); reopening it", why);
+      g_srv = srv = reopen_listener(srv);
+      pf.fd = srv;
+      accept_failures = 0;
+      continue;
+    }
+    if (cfd < 0) {
+      usleep(100 * 1000); /* never spin on a failing accept */
+      continue;
+    }
+    accept_failures = 0;
 
     no_sigpipe(cfd);
     setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -911,7 +1150,8 @@ int main(void) {
       pthread_mutex_unlock(&g_lock);
     }
   }
-  close(srv);
+  g_srv = -1;
+  if (srv >= 0) close(srv);
 
   /* Give open connections a moment to finish their reply. */
   for (i = 0; i < 50; i++) {

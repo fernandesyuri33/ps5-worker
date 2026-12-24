@@ -50,6 +50,11 @@ export interface DaemonStatus {
   pid: number;
   uptime_s: number;
   ncpu: number | null;
+  /** CPUs that jobs may run on. */
+  ncpu_usable: number | null;
+  /** Script jobs that get full-speed CPUs at a time; null when CPUs are alike. */
+  fast_slots: number | null;
+  fast_slots_busy: number | null;
   cpu_temp_c: number | null;
   soc_temp_c: number | null;
   cpu_freq_mhz: number | null;
