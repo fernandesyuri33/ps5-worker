@@ -904,8 +904,8 @@ has no OpenSSL, no ICU and no inspector.
   (`child_process`), sends a signal, or Node's default start-up (signal
   handlers, raising the open file limit). The next section has the
   start-up and one spawn; sending signals is still not run.
-- Not measured: HTTPS and anything else that needs OpenSSL, `Intl`, npm
-  packages, long runs, memory growth, many workers, the inspector.
+- Not measured with this build: HTTPS and anything else that needs
+  OpenSSL, and `Intl`. The build with both is two sections down.
 
 ## Node.js 24.11.1 — Default Start-up and One Spawn
 
@@ -949,6 +949,50 @@ run, with the same free memory.
   change in how libuv starts a child (`fork` without `execve`, or the
   ELF loader); neither was tried.
 
+## Node.js 24.11.1 — The Build With OpenSSL and ICU
+
+Run 2026-12-24, three runs, each once, the daemon answering before and
+after each with the same free memory. The build has OpenSSL 3.5.4 and
+ICU 77.1 with full data, still no inspector: a 126 MB ELF. It has the
+page-size fix compiled in, and the argument file no longer carries
+`--no-freeze-flags-after-init`.
+
+- `node -e` printed
+  `hello from node v24.11.1 3.5.4 77.1 1.234,5` (OpenSSL and ICU
+  versions, and a number formatted for pt-BR), exit code 0.
+- The tour of the first run: **18 of 18** checks pass, the two that
+  needed the crypto module included.
+- A second script, 12 checks for what the build adds: **12 of 12** pass.
+  - Hashes and HMAC (52 hashes and 134 ciphers listed), random bytes
+    and UUIDs, an AES-256-GCM round trip, Ed25519 and RSA-2048 key
+    generation with sign and verify, PBKDF2 and scrypt, WebCrypto.
+  - `Intl` in pt-BR: a long date, currency, collation, plural rules and
+    the segmenter.
+  - TLS 1.3 on loopback and an HTTPS server on loopback, with a
+    throwaway certificate.
+  - One HTTPS `fetch` to the internet: status 200 in 121 ms, the
+    certificate checked against Node's 146 bundled roots. The console's
+    clock was within a few minutes of the PC's.
+- Node was 0.15 to 0.18 s old when the script started and used 113 MiB
+  (resident) at that point, against 70 MiB for the build without ICU.
+- Each run took about 21 s end to end, nearly all of it sending the
+  126 MB file; the scripts ran in 1.5 s and 0.7 s.
+- One run each, next to the same Node version on the PC:
+
+  | Check | Console | PC |
+  |---|---|---|
+  | `fib(35)` | 138 ms | 103 ms |
+  | Sort 1,000,000 doubles | 106 ms | 80 ms |
+  | JSON round trip, 5.7 MiB | 229 ms | 92 ms |
+  | SHA-256 of 64 MiB | 1,252 MiB/s | 313 MiB/s |
+  | PBKDF2-SHA-256, 100,000 rounds | 25 ms | 178 ms |
+
+  The console is ahead on the two SHA-256 rows. Likely cause, not
+  checked on the console: its CPU has SHA instructions, and the PC's
+  has none.
+- Not measured: npm packages, long runs, memory growth, many workers,
+  HTTPS under load, the inspector.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to
@@ -972,8 +1016,8 @@ know:
 13. Run libuv's event loop: 298 of the 335 tests of its suite that were
     run pass
 14. Run V8 with its JIT and WebAssembly, and Node.js 24 on top of it:
-    files, timers, TCP, HTTP, worker threads (a build without OpenSSL and
-    ICU, with a handful of small changes to V8)
+    files, timers, TCP, HTTP, worker threads, crypto, TLS, HTTPS to the
+    internet and `Intl` (with a handful of small changes to V8)
 
 What a payload cannot do, as far as measured:
 1. Make symbolic links, hard links, named pipes or Unix sockets on a path

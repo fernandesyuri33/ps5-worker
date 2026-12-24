@@ -34,7 +34,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
 | 6 | Real compute: native-speed jobs | Not started |
-| 7 | Node.js on the console | Under way: Node 24 starts and runs scripts on the console; crypto, process start and a real test suite still open |
+| 7 | Node.js on the console | Under way: Node 24 runs scripts on the console, with crypto, HTTPS and `Intl`; process start and a real test suite still open |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
 console. Phases 5 and 6 are what turns a working pipeline into something
@@ -500,8 +500,12 @@ Cheapest step first; each one decides whether the next is worth doing.
      on the console (`/data/ps5-node/args`, one per line). By default it
      starts without installing signal handlers and without raising its
      open-file limit; both are opt-in lines in that file, not run yet.
-   - [ ] The build with OpenSSL and ICU (crypto, HTTPS, `Intl`), and the
-     page-size fix in place of the start-up flag that stood in for it.
+   - [x] The build with OpenSSL 3.5.4 and ICU 77.1 (2026-12-24): a
+     126 MB ELF, 113 MiB resident at start. The same tour passes 18 of
+     18, and a second one passes 12 of 12: hashes, ciphers, signatures,
+     WebCrypto, `Intl` in pt-BR, TLS and HTTPS on loopback, and one
+     HTTPS request to the internet. The page-size fix replaces the
+     start-up flag that stood in for it.
    - [ ] Arguments and environment per job through the daemon, instead
      of one file on the console.
    - [x] Node's default start-up (signal handlers, open-file limit),
