@@ -1349,6 +1349,239 @@ away by itself. The console exposes no load figure to a payload, so
 what was busy is not known. Timings compared in this section were taken
 outside that window.
 
+## p29_loadcost — Where the Time Before `main` Goes
+
+2026-12-24, late evening, daemon 0.8.0 (the same daemon process as
+earlier that day; the owner had used the console for a game in between).
+Each program was stored on the console and started with `ps5ctl.py run`;
+the time is from the request on the PC to the first output.
+
+| Program | Size | First output after |
+| --- | --- | --- |
+| `p29_loadcost.elf`, does nothing | 112 KB | 0.44 to 0.50 s |
+| `p29_big.elf`, 96 MiB of initialised data | 101 MB | 0.73 to 0.84 s |
+| `p29_text.elf`, 36 MiB in the executable segment | 38 MB | 0.51 to 0.57 s |
+| `p29_rela.elf`, 100,000 relative relocations | 3.3 MB | 0.45 to 0.52 s |
+| Node as built until now | 126 MB | 2.8 to 3.0 s in eleven runs, 2.0 s in two |
+| Node linked without `-rdynamic` | 110 MB | 0.82 to 0.94 s |
+
+- **Size is cheap**: 96 MiB add about 0.3 s, executable or not.
+  Relative relocations cost nothing that shows.
+- **Node spent 2.1 s of its own processor time before `main`.**
+  `process.cpuUsage()` on the script's first line gave 2.1 s of user
+  time with Node up for 0.08 s, in six runs out of six.
+- **Cause: the SDK's start-up code and Node's exported names.** The
+  SDK's start-up code (`crt/rtld_payload.c` in its public source) finds
+  each function a program takes from the console's libraries by walking
+  the program's own dynamic symbol table from the top, comparing names.
+  Node's build files ask for `-rdynamic`, so that table held 107,168 of
+  Node's own names (12 MB of text); 352 imports times that table is
+  about 38 million string comparisons in every run.
+- **Fix, in the port's kit**: `ps5-cc` drops `-rdynamic` and
+  `--export-dynamic` when linking (`PS5_KEEP_EXPORTS=1` keeps them). The
+  relinked Node exports 379 names, uses 0.09 s of user time before the
+  script, and its first output comes after 0.82 to 0.94 s.
+- **Nothing else changed with it**: both tours pass (18 of 18, 12 of
+  12), `workers-alive.js` and `thread-scaling.js` run as before, vitest
+  passes 51 of 51 with one and with four test threads. The whole vitest
+  command with one thread took 2.95 s, against 4.99 s with the old
+  binary in the same hour.
+- What is left of the 0.9 s: about 0.45 s that any stored program
+  costs, and the size. Not split further.
+
+**The console has two speeds, and the table above was measured in the
+fast one.** A one-line script with the old Node: 3.0 s end to end,
+against 6.4 s in the afternoon. vitest with one thread, old Node:
+0.76 s reported, against 1.28 s. `thread-scaling.js` with one thread:
+0.66 s against 0.9 s. In between, the owner played a game; the daemon
+was not restarted and no payload was reloaded.
+
+About an hour later (from 23:45, processor at 42 to 45 °C instead of
+47 to 52 °C) the console was back at the afternoon's speed, and both
+binaries were measured again:
+
+| State | Node as first built | Node linked without `-rdynamic` |
+| --- | --- | --- |
+| Fast | first output after 2.8 to 3.0 s, 2.1 s of user time before the script | 0.82 to 0.94 s, 0.09 s |
+| Slow | 6.53 to 6.63 s in six runs, 5.3 s | 1.11 to 1.22 s, 0.11 to 0.13 s |
+
+So the afternoon's 6.3 s before Node started were the same symbol
+walk, and the fix takes it from 6.6 s to about 1.15 s in the slow
+state. In that state the Node tour takes 1,344 to 1,382 ms (1,014 ms in
+the fast one) and the vitest demo with one reused thread 1.32 to
+1.47 s (0.79 s). What switches the console is not known, nor which
+state is the usual one; the daemon's status reads 800 MHz in both.
+The owner says the fast hour began when he had just stopped using
+another homebrew application; whether it was still open during that
+hour was not recorded. So the guess to test is that the console runs
+payloads faster while an application is open. Not tested; probe 30
+below is the measure for it. Until then, the state shows in Node's
+processor time before a script's first line: 0.09 s fast, 0.11 to
+0.13 s slow.
+In the slow state a plain loop of 200 million additions and remainders
+took 830 ms in Node on the console against 657 ms on the PC, so
+arithmetic alone is not what the slow state costs most. The four-thread
+line of `thread-scaling.js` still varies from run to run (1.2 to 3.8 s
+in five runs, old and new binary alike).
+
+## Node Port — Two Libraries of a Real Workspace Under vitest
+
+2026-12-25, daemon 0.8.0, console in the slow state above. Two
+libraries of a private pnpm + Nx monorepo (530 files, 21 test files,
+341 tests, one of them importing zod), with the monorepo's tool
+versions (vitest 4.1.0, vite 8.0.1, rolldown 1.0.0-rc.10). Details and
+commands: `tests/workspace/README.md` in the port's repository.
+
+**All 341 tests pass on the console in every setting tried.** Time
+vitest reports, then the whole command:
+
+| Test threads | Console | PC, same setup |
+| --- | --- | --- |
+| 1, reused | 4.61 to 4.68 s, 7.5 s | 1.41 s, 1.96 s |
+| 2, reused | 4.13 to 4.27 s, 7.0 to 7.15 s | not run |
+| 4, reused | 4.99 to 5.15 s, 7.8 to 8.1 s | 0.93 s, 1.48 s |
+| 1, fresh per file | 13.47 s, 16.4 s | 3.94 s, 4.48 s |
+| 4, fresh per file | 8.46 to 8.49 s, 11.3 to 11.4 s | 1.35 s, 1.90 s |
+
+- The PC as the monorepo runs it (native bundler, child processes):
+  about 1.0 s reported, 1.3 to 1.5 s for the command. **For this code
+  the console takes four to five times as long as the PC.**
+- Half of the console's time is the bundler (transform 2.3 s; 0.56 s
+  on the PC with the same WebAssembly build, 0.23 s native). It runs
+  on one thread, so more test threads only wait for it.
+- More bundler threads are not an option with this rolldown version:
+  its WebAssembly build panics with two or four, on the PC as well.
+- Unpacking 2,166 files (57.5 MB) on `/data`: 17.6 s, 123 files a
+  second.
+- Needed around the libraries: npm's flat `node_modules`; the
+  bundler's WebAssembly build with helper packages of its own date
+  (newer ones fail on a PC too); a WebAssembly memory ceiling of 20480
+  pages; the two Nx plugins out of the config; `--pool=threads` on the
+  command line, because a root `pool` setting does not reach
+  `projects`.
+
+**`child_process` now fails before `fork`.** The first runs here used
+vitest's default pool by mistake (the setting above). Each made Node
+fork a child that the kernel then refused to turn into a program, about
+six times in all; the console answered after each, and vitest printed
+nothing until the timeout. libuv's `uv_spawn` now returns `ENOSYS` on
+the console before `fork`, so no child is created: `spawn-once.js`
+prints `spawn threw: ENOSYS spawn ENOSYS` after 10 ms and Node goes on
+working, and vitest with the default pool ends in 12.8 s with `spawn
+ENOSYS`. A first version of the change returned without initialising
+the handle and Node aborted in `uv_close` (exit 137); the second
+initialises it, as libuv's other error paths do.
+
+## p30_speedstate — What the Slow State Is Slow At
+
+2026-12-25, 00:25, daemon 0.8.0, console in the slow state (no
+application open, processor at 41 °C). One run, three rounds of each
+measurement, single thread; the same source built with gcc on the PC.
+
+| Measurement | Console, slow state | PC |
+| --- | --- | --- |
+| chain of dependent additions (the clock the core really runs at) | 3.05 GHz | 4.0 GHz |
+| random reads through a 64 MiB table | 581 ns a read | 80 to 83 ns |
+| reading the same table in order | 3.0 GiB/s | 23 to 24 GiB/s |
+
+- **The processor is not clocked down.** 3.05 GHz with nothing else
+  open; the 800 MHz that `sceKernelGetCpuFrequency` reports is not the
+  core's speed.
+- **Memory is what is slow: seven to eight times slower than the PC**,
+  for random and for ordered reads alike, while the clock is three
+  quarters of the PC's. That fits what the slow state cost most (the
+  symbol walk of probe 29, the bundler) and why a plain arithmetic loop
+  in Node nearly matched the PC.
+- 16 KiB pages under a hypervisor would explain slow random reads but
+  not slow ordered ones, and the test further down shows this is a
+  state of the console, not a fixed cost.
+
+Read on the web the same day, none of it checked here:
+
+- ps5upload's release notes (9.2.1) say the "CPU frequency" figure is
+  a fixed reference rate, 800 MHz on every console, and that the real
+  clocks come from the console's power controller. Tried by its users
+  on firmware 13.20 and 13.60.
+- The public ps5-hwinfo tool reads them with
+  `int sceKernelGetCpuCoreClock(int mhz[8])` and
+  `int sceKernelGetSocClock(uint32_t mhz[26])`; its labels for the
+  second include the memory and fabric clocks (`UCLK`, `FCLK`), marked
+  as partly inferred. ps5-exporter's README gives the graphics clock as
+  900 MHz in the menu and about 2150 MHz in a game: the console does
+  change clocks with what is running.
+- The notes of a homebrew emulator project (ProsperoEden) say the
+  kernel picks a clock profile when a title starts, that
+  `sceKernelSetCpumodeGame` accepts 0 and 1 and changes no clock, that
+  `sceSystemServiceChangeCpuClock` returns success and changes nothing
+  measurable, and that CPUs 2n and 2n+1 share a core.
+
+`p30_clock.elf` is the same probe, first reading the two clock tables
+once. Its one run so far is at the end of the next section.
+
+### What Switches the State: an Application Being Open
+
+2026-12-25, 00:29 to 00:36. The owner opened another homebrew
+application (a registered title, launched from the home screen), left
+it at its menu, sent it behind the home screen, then closed it. After
+each step: the probe once, a one-line Node script twice, and the
+341-test run of the two-library workspace once (one reused test
+thread). Every run passed all 341 tests; the console answered after
+each, processor at 44 to 46 °C.
+
+| Measurement | Nothing open (00:29) | Application in front, at its menu (00:31) | Open behind the home screen (00:32) | Closed one to two minutes before (00:34) | PC |
+| --- | --- | --- | --- | --- | --- |
+| chain of dependent additions | 3.04 to 3.07 GHz | 3.25, 3.25, 2.92 GHz | 3.42 to 3.44 GHz | 3.11 to 3.14 GHz | 4.0 GHz |
+| random reads, 64 MiB table | 578 to 599 ns | 183 to 185 ns | 158 to 159 ns | 270 ns | 80 to 83 ns |
+| ordered reads | 2.9 GiB/s | 8.1 to 9.1 GiB/s | 12.8 to 13.1 GiB/s | 7.5 to 7.7 GiB/s | 23 to 24 GiB/s |
+| Node, first output of a one-line script | 1.13 to 1.19 s | 0.70 to 0.72 s | 0.61 to 0.71 s | 0.86 to 0.89 s | |
+| Node, processor time before the script | 0.117 to 0.128 s | 0.080 to 0.082 s | 0.072 to 0.077 s | 0.083 s | |
+| 341 tests, inside vitest | 4.61 to 4.68 s (earlier that night) | 3.14 s | 1.87 s | 2.66 s | 1.0 s |
+| the whole command | 7.5 s (earlier that night) | 5.44 s | 3.45 s | 4.64 s | 1.3 s |
+
+- **A payload runs faster while a registered application is open.**
+  Memory reads get three to four and a half times faster and the core
+  clock rises by an eighth; the test run falls from almost five times
+  the PC's time to under two.
+- **Fastest with the application suspended behind the home screen**,
+  not in front. A guess, not measured: in front the application itself
+  uses processor and memory.
+- **Closing the application does not drop the console back at once.**
+  A minute or two later it was between the two states, and five
+  minutes after closing the probe gave the same figures again (3.11 to
+  3.14 GHz, 270 ns, 7.5 to 7.7 GiB/s): a third, steady level, not a
+  slide. Its Node start times (0.86 to 0.89 s, 0.083 s of processor
+  time) match what 2026-12-24 called the fast state, which lasted about
+  an hour after the owner stopped playing. So that "fast" hour was this
+  middle level, and an open application is faster still.
+- Not measured: whether any application does this or only this one,
+  what the fast state costs in fan noise and power, and the gain with
+  more than one thread. Why memory is the part that changes is not
+  known.
+
+The follow-up probe ten minutes after closing gave 3.08 to 3.13 GHz,
+274 to 276 ns and 7.3 to 7.7 GiB/s: still the middle level.
+
+**The clock tables, read once** (`p30_clock.elf`, 00:47, with the
+owner's ok, thirteen minutes after the application was closed, middle
+level). Both calls returned 0 from a plain payload, no raised
+privileges; the console answered afterwards, processor at 44 °C.
+
+- `sceKernelGetCpuCoreClock` wrote 8 entries, in MHz:
+  `3200 3200 3200 3200 800 800 800 800`. Four cores at 3200 MHz and
+  four at 800 MHz, which is the quarter speed that probes 7 to 9
+  measured on half of the CPUs. The chain measurement in the same run
+  gave 3.09 to 3.12 GHz.
+- `sceKernelGetSocClock` wrote 26 entries:
+  `1254 500 762 762 762 2000 1000 1000 500 738 1000 1200 1200 600 1111
+  1250 1394 330 660 400 900 2000 2000 425 750 900`. By the labels of
+  the public ps5-hwinfo tool, partly inferred there and not checked
+  here: entry 5 a memory clock (2000), 20 the graphics clock (900, the
+  figure ps5-exporter gives for the menu), 23 and 24 the memory
+  controller and fabric clocks (425 and 750).
+- One reading says nothing about what changes. The same reading with
+  nothing open for a long time and with an application open is what
+  would show which clocks move with the state. Not done.
+
 ## Smaller Facts Found on the Way
 
 - A program that faults ends with exit code 137 and no message. The kit

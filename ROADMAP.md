@@ -536,7 +536,15 @@ Cheapest step first; each one decides whether the next is worth doing.
      port gives workers 128 MiB; 16 start.
    - [x] The TypeScript 5.9.3 compiler runs under it (one small file).
      TypeScript 7, a native program, cannot run on the console.
-   - [ ] Where the 6.3 s before Node starts go.
+   - [x] Where the time before Node starts went (2026-12-24, probe
+     29): Node was linked with `-rdynamic`, and the SDK's start-up code
+     walks the program's whole table of exported names once for each
+     imported function. 2.1 s of processor time in every run. The kit
+     now drops the option when linking. The console has two speeds
+     (see the probe 30 item below): in the slow one, where the
+     6.3 s above were measured, Node's first output now comes after
+     1.15 s instead of 6.6 s; in the fast one after 0.9 s instead of
+     3.0 s.
    - [x] Node's default start-up (signal handlers, open-file limit),
      run once with the owner's ok: works. The limit is already at its
      maximum (13,952), so nothing is raised.
@@ -545,6 +553,11 @@ Cheapest step first; each one decides whether the next is worth doing.
      comes back as `ENOENT`, and Node goes on working. So stock
      `child_process` starts nothing on the console; parallel work
      inside Node means worker threads, which work.
+   - [x] `child_process` refuses before creating a child (2026-12-25):
+     libuv's `uv_spawn` returns `ENOSYS` on the console ahead of
+     `fork`. A tool that starts processes by default (vitest's default
+     pool) now fails in seconds with that error instead of waiting for
+     children that never start.
    - [ ] If a second Node process turns out to be needed: teach libuv
      to start a child without `execve` (step 3). Not needed for a test
      runner that can use worker threads; whether the target's runner
@@ -578,13 +591,42 @@ Cheapest step first; each one decides whether the next is worth doing.
    - Decided (24/12/2026): the executable-memory path is not reported
      to the SDK project. The kit's lock and retry cover it, so the
      port does not depend on a fix there.
-   - [ ] Package installation without links (see step 5), and a
-     package of real size.
+   - [x] Two libraries of a real workspace (2026-12-25): 21 test
+     files, 341 tests, all passing on the console with one, two and
+     four test threads. Best time 4.1 to 4.7 s inside vitest and 7.0 to
+     7.5 s for the command, against about 1.0 s and 1.3 s on the PC:
+     four to five times as long. Half of it is the bundler, which runs
+     as WebAssembly on one thread; more test threads do not help, and
+     more bundler threads crash this rolldown version on a PC too.
+     Installed flat with npm, sent as one archive.
+   - [ ] An application of the same workspace: a thousand test files,
+     path aliases between libraries, a database or a browser-like
+     environment. Not tried.
+   - [ ] A newer rolldown WebAssembly build, where the bundler may use
+     more than one thread.
+   - [x] What switches the console between its two speeds (2026-12-25,
+     probe 30): a registered application being open. With nothing open
+     the core runs at 3.05 GHz but memory reads are seven to eight
+     times slower than the PC's; with another homebrew application
+     open behind the home screen they are three to four and a half
+     times faster, and the same 341 tests take 1.9 s inside vitest and
+     3.5 s for the command (4.6 s and 7.5 s with nothing open, 1.0 s
+     and 1.3 s on the PC). Closing the application does not drop the
+     speed at once.
+   - [ ] How to hold the fast state on purpose. Decided (25/12/2026):
+     ps5-worker becomes a homebrew application of its own, later; until
+     then an application is left open while agents use the console. Not
+     measured: whether any application does it, how long the speed
+     lasts after closing, fan noise and power in the fast state, and
+     which clocks move (the clock tables were read once, in one state;
+     see probe 30).
 
 Steps 1 to 4 were probes and step 5 a library; steps 6 and the first
 part of 7 took one day more. What is left of step 7 is the unknown part:
-a Node that runs a 51-test demo in four threads is not yet a Node that
-runs a real project's suite.
+a Node that runs two libraries' tests is not yet a Node that runs a real
+project's suite. For this kind of work the console is five times slower
+than the PC with nothing open and under twice as slow with an
+application open, so what it saves is mostly the PC's noise.
 
 Known in advance, not tested: the native binaries the monorepo's tools
 bring (esbuild, swc, rollup, lightningcss, oxc-resolver) are published
