@@ -3,11 +3,13 @@
 What is built, what is next, and what still needs a console switched on.
 Last updated 2026-12-24.
 
-**Paused on 2026-12-24 with phases 0 to 5 done, and picked up again the
-same day for phase 7: finding out whether Node.js can run on the
-console.** The owner's reason: the PC that runs the agents is loud, so
-whatever work can move to the console should, and a long port is
-acceptable. Phase 6 stays not started. "After each console restart" has
+**Phases 0 to 5 are done and validated on a console. The work now is
+phase 7, Node.js on the console: Node 24 starts there and runs scripts,
+and is not usable for real work yet.** The owner's reason: the PC that
+runs the agents is loud, so whatever work can move to the console should,
+and a long port is acceptable. The project was paused for a few hours on
+2026-12-24 before that turned up; it is not paused now, the port just
+comes first. Phase 6 stays not started. "After each console restart" has
 the steps to get a console ready.
 
 ## Goal
@@ -32,7 +34,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
 | 6 | Real compute: native-speed jobs | Not started |
-| 7 | Node.js on the console | Investigation under way: probes 15 to 20 done, the port not started |
+| 7 | Node.js on the console | Under way: Node 24 starts and runs scripts on the console; crypto, process start and a real test suite still open |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
 console. Phases 5 and 6 are what turns a working pipeline into something
@@ -339,7 +341,7 @@ console.
    functions do, is unknown. Nothing here was tried: changing a system-wide
    CPU mode is not something to do blindly.
 
-### Phase 6 — Real compute — not started, parked
+### Phase 6 — Real compute — not started
 
 Where it stands. Native code already runs: `ps5_run` with `elf_path` takes
 an ELF built on the PC. One thread of the native test job (`job_spin`)
@@ -351,7 +353,7 @@ would add first is convenience: the agent sends C source instead of a
 built ELF. That is about one working session. The other two candidates
 below are days to weeks, with the porting effort unknown.
 
-Also looked at when the project was parked, and left out:
+Also looked at, and left out:
 
 - **Network access for scripts.** Scripts have none by design, not because
   the console lacks it: the daemon talks TCP and an ELF job can open
@@ -383,7 +385,7 @@ first:
 - **A JIT runtime (LuaJIT or a JS engine with a JIT).** RWX memory is
   confirmed (probe 2), so it is feasible; porting effort is the unknown.
 
-### Phase 7 — Node.js on the console — investigation under way
+### Phase 7 — Node.js on the console — under way
 
 Why: the work the owner wants off the PC is a TypeScript monorepo (Node
 24, pnpm, Nx, vitest, tsc), and nothing short of Node runs it. As told by
@@ -417,8 +419,8 @@ Cheapest step first; each one decides whether the next is worth doing.
      1. `fork` alone: a child that is a copy of the runtime and goes on
         to run other code, never calling `execve`. Enough for Node
         starting Node (test workers, `child_process.fork`), not for Node
-        starting a shell or git. Open: `fork` from a process with many
-        threads, which Node is.
+        starting a shell or git. `fork` from Node, a process with many
+        threads, works (run once, see step 7).
      2. Hand the ELF to the loader that already runs on the console, as
         the daemon does for ELF jobs. Works today for programs built with
         the SDK; the child is the loader's, not the runtime's, so pipes
@@ -432,20 +434,96 @@ Cheapest step first; each one decides whether the next is worth doing.
    4 GiB works, and pages in it go between writable and executable and
    back. A 16 GiB reservation is refused, so V8's sandbox and the large
    guard regions for WebAssembly memories have to be off or smaller.
-5. [ ] Build libuv with the SDK and run part of its test suite.
+5. [x] Build libuv with the SDK and run its test suite.
    - [x] libuv 1.51.0 builds as a static library with a two-line change
      and five small stand-in functions, and a first program ran on the
-     console: loop, timers, thread pool, files, DNS and TCP work;
-     `uv_cpu_info`, `uv_exepath` and the memory totals do not (see
-     `probes/RESULTS.md`). The changed copy is not in a repository yet.
-   - [ ] Console-specific code for those three calls.
-   - [ ] Run libuv's own tests, leaving out the ones that start
-     processes until step 3 is decided.
-6. [ ] Build V8 alone (`d8`) and run a script.
+     console: loop, timers, thread pool, files, DNS and TCP work.
+   - [x] Console-specific code for the CPU list, the memory totals, the
+     resident memory, the load average (answers zero: the console keeps
+     none) and the file-time calls (`futimens` and `utimensat` fail in
+     the kernel; `futimes`, `utimes` and `lutimes` stand in).
+   - [x] libuv's own tests on the console, one process per test, leaving
+     out the ones that start processes, send signals or change priority,
+     affinity or limits: 298 of 335 pass, 5 do not apply, 32 fail. The
+     failures are limits of the console, not of the port, and they are
+     the list a Node on the console has to live with:
+     - no symbolic or hard links, named pipes or Unix sockets on a path
+       in `/data` (the only place with room); the tmpfs mounts allow
+       them and hold 1 MiB;
+     - `/data` does not keep a file's access time;
+     - no user database, no host name, no load average;
+     - `SO_REUSEPORT` balancing is refused.
+     See `probes/RESULTS.md` for the table per test.
+   - [x] Found on the way: the SDK's `libc.a` has 233 system-call
+     functions that return the error number instead of -1 with `errno`
+     set, so a program checking `< 0` or `== -1` never sees a failure.
+     A replacement object linked first fixes it (confirmed on the
+     console with probe 22). Reported as
+     [ps5-payload-dev/sdk#97](https://github.com/ps5-payload-dev/sdk/issues/97).
+   - What the no-links limit means for the target workload: pnpm lays
+     `node_modules` out with symbolic links and hard links, so that
+     layout cannot be copied to `/data` as it is. Ways out, none tried:
+     a flat install (`node-linker=hoisted`), or bundling each test run
+     into files with no `node_modules` at all.
+   The changed libuv, the replacement object, the compiler wrapper and
+   the Node patches are in a repository of their own, `ps5-node-port`
+   (private for now).
+6. [x] Build V8 alone and run a script. V8 13.6 was built as part of
+   Node 24.11.1, and a small embedder linked against those libraries ran
+   on the console, first with `--jitless` (no machine code written),
+   then with the JIT, WebAssembly included.
+   - [x] Node's `configure` and the first libraries (V8's base library,
+     libuv, c-ares, and others) compile for the console. What it took
+     is in `probes/RESULTS.md`: the make generator instead of ninja,
+     `host_os=linux` plus two gyp files taught that the build tools run
+     on Linux while the target is FreeBSD-like, a stand-in `malloc.h`,
+     and V8's `preserve_most` calling convention switched off (the
+     SDK's compiler refuses it).
+   - [x] The whole build without errors: about 4,000 object files.
+   - [x] The embedder on the console. Two things about the console
+     stopped V8 and are patched (probe 24 and `probes/RESULTS.md`):
+     its pages are 16 KiB where V8 assumed 4 KiB for x64, and `mmap`
+     with an address hint at 2^40 or above fails instead of picking
+     another address. The snapshot made on the PC, with 4 KiB pages,
+     loads as it is. Measured once: `fib(30)` in 122 ms without the JIT
+     and 15 ms with it.
 7. [ ] Node itself; then a pure-TypeScript package with its tests.
+   - [x] Node 24.11.1 starts on the console and runs a script
+     (2026-12-24). First build without OpenSSL, ICU and the inspector:
+     a 79 MB ELF, started in 0.13 s, 70 MiB resident. A tour of 18
+     checks passed 16 (files, streams, zlib, TCP and HTTP on loopback,
+     `fetch`, DNS, a worker thread, WebAssembly, ES modules, timers);
+     the other two need the crypto module, which that build leaves out.
+     Three one-run timings against Node 24 on the PC: 132 against
+     103 ms, 110 against 80 ms, 229 against 92 ms.
+   - An ELF job takes no arguments, so this Node reads them from a file
+     on the console (`/data/ps5-node/args`, one per line). By default it
+     starts without installing signal handlers and without raising its
+     open-file limit; both are opt-in lines in that file, not run yet.
+   - [ ] The build with OpenSSL and ICU (crypto, HTTPS, `Intl`), and the
+     page-size fix in place of the start-up flag that stood in for it.
+   - [ ] Arguments and environment per job through the daemon, instead
+     of one file on the console.
+   - [x] Node's default start-up (signal handlers, open-file limit),
+     run once with the owner's ok: works. The limit is already at its
+     maximum (13,952), so nothing is raised.
+   - [x] One `child_process.spawn` of a console ELF, run once with the
+     owner's ok: Node forks, the kernel refuses the program, the error
+     comes back as `ENOENT`, and Node goes on working. So stock
+     `child_process` starts nothing on the console; parallel work
+     inside Node means worker threads, which work.
+   - [ ] If a second Node process turns out to be needed: teach libuv
+     to start a child without `execve` (step 3). Not needed for a test
+     runner that can use worker threads; whether the target's runner
+     can is not checked.
+   - [ ] The libuv tests held back (processes, signals, priority,
+     affinity, limits): still not run.
+   - [ ] Package installation without links (see step 5), then a
+     pure-TypeScript package with its tests.
 
-Steps 1 to 4 were probes and are done. From step 5 on it is a port: days
-to weeks, with no guarantee.
+Steps 1 to 4 were probes and step 5 a library; steps 6 and the first
+part of 7 took one day more. What is left of step 7 is the unknown part:
+a Node that starts is not yet a Node that runs a test suite.
 
 Known in advance, not tested: the native binaries the monorepo's tools
 bring (esbuild, swc, rollup, lightningcss, oxc-resolver) are published

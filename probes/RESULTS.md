@@ -637,6 +637,318 @@ Run on the console (one program, once):
   `os.totalmem()`.** Not tried: libuv's own test suite, pipes, child
   processes, signals, UDP, file watching, TTY.
 
+## libuv 1.51.0 — Its Own Tests on the Console
+
+libuv's test suite has 446 tests. 335 of them were run on the console,
+one ELF job per test, with a status check every 20 tests. The console
+answered at every check (42 to 46 °C, free memory unchanged, no job left
+behind) and at the end.
+
+Left out on purpose, 111 tests:
+
+- 74 that start processes, send signals, or change priority, CPU
+  affinity or limits. These act on the kernel in ways that need the
+  owner's go-ahead first, and were not run.
+- 29 that need a second helper process, which an ELF job cannot start.
+- 3 that need a terminal and 5 that need UDP multicast.
+
+Result, with the console-specific code below and the corrected system
+call stubs (probe 22): **298 pass, 5 do not apply, 32 fail.** Before the
+corrected stubs: 295, 4, 36. No test that passed before fails now.
+
+Console-specific code written for libuv, all under `__PROSPERO__`:
+
+- Thread names through `pthread_set_name_np` and `pthread_getname_np`.
+- `accept4` and `dup3` made from `accept`/`dup2` plus `fcntl`;
+  `setproctitle` and `ttyname_r` as stand-ins.
+- `uv_get_total_memory` and `uv_get_free_memory` from the console's
+  flexible-memory figures; `uv_cpu_info` that tolerates the missing model
+  name and per-CPU times.
+- `uv_resident_set_memory` asking the kernel for the record size first
+  (probe 23).
+- `uv_loadavg` reporting zeros, since the console has no load average.
+- File times set through `utimes`/`futimes`/`lutimes`, because the kernel
+  refuses `utimensat` and `futimens` (probe 22).
+
+Why the 32 fail. Every one is something the console does not have, not a
+fault in the event loop:
+
+- **Unix sockets bound to a path, 10 tests** (`pipe_*`, `handle_fileno`,
+  `udp_send_unix`): `bind` in `/tmp` is refused with `EACCES`, and in
+  `/data/` with `EOPNOTSUPP` (probe 21). Socket pairs work (probe 16).
+- **Symbolic links and hard links, 6 tests** (`fs_symlink`, `fs_link`,
+  `fs_chown`, `fs_file_loop`, `fs_fstat_st_dev`, `fs_lutime`):
+  `EOPNOTSUPP` in `/data/` (probe 21).
+- **Access time, 3 tests** (`fs_utime`, `fs_futime`, `fs_utime_round`):
+  `/data/` keeps the modification time a program sets but not the access
+  time (probe 21).
+- **No user database, 5 tests** (`get_passwd`, `get_passwd2`,
+  `get_group`, `homedir`, `platform_output`): `getpwuid` finds nothing
+  and `HOME` is not set (probe 23).
+- **Eight others**: `gethostname` (the host name is empty),
+  `getnameinfo_basic_ip6` (no IPv6), `tcp_reuseport` and `udp_reuseport`
+  (`SO_REUSEPORT` refused), `watcher_cross_stop` (binding its many UDP
+  sockets fails part way), `fs_statfs` (the file system reports more
+  free file slots than it has in total), `dlerror` (the loader's error
+  text does not name the file), `fs_realpath` (`realpath` of a missing
+  file returns a path instead of failing).
+
+`uv_exepath` still fails: a payload loaded from a socket has no path on
+disk. Left as it is.
+
+## p21_fs — What the Writable File Systems Allow, and the Process Limits
+
+Run through the daemon. It works inside a directory it creates and
+removes, with files of a few kilobytes.
+
+Limits of a payload process: 13952 open files, 1604 processes, a 2 MiB
+stack, 32 GiB of data, unlimited address space. 7 descriptors are open
+at start. uid 1, effective uid 0, `HOME` unset, working directory `/`.
+
+| | `/data/` | `/system_tmp`, `/mnt` |
+| --- | --- | --- |
+| File system | nullfs over Sony's "bfs" | tmpfs |
+| Free space | 167 GB | 0 MiB and 1 MiB |
+| Create, write, fsync, rename, truncate | ✅ | ✅ (until full) |
+| Symbolic link | ❌ `EOPNOTSUPP` | ✅ |
+| Hard link | ❌ `EOPNOTSUPP` | ✅ |
+| Named pipe (`mkfifo`) | ❌ `EOPNOTSUPP` | ✅ |
+| Unix socket bound to a path | ❌ `EOPNOTSUPP` | ✅ |
+| Set modification time | ✅ | ✅ |
+| Set access time | ❌ accepted, but reads back as "now" | ✅ |
+| `chmod`, `flock`, `fcntl` lock, shared `mmap` | ✅ | ✅ |
+| Case-sensitive names, 204-character names | ✅ | ✅ |
+
+- **Conclusion: the only place with room has no symbolic links, no hard
+  links, no named pipes and no Unix sockets on a path. The places that
+  have them have no room.** A `node_modules` tree laid out by pnpm is
+  made of symbolic links and hard links, so it cannot be copied to the
+  console as it is. The other mounted file systems (`/system_data`,
+  `/mnt/rnps`, both ufs) were not written to.
+
+## p22_errconv — Do the File Functions Report Failure the Usual Way?
+
+In libuv's tests `symlink` came back with 45, not -1. This probe calls 31
+path functions on a path whose directory does not exist and 16
+descriptor functions on a descriptor that is not open. It creates
+nothing.
+
+- With the SDK as it is: **17 of the 47 return the error number itself,
+  as a positive value, and leave `errno` alone**: `chown`, `lchown`,
+  `link`, `symlink`, `readlink`, `lutimes`, `utimensat`, `statfs`,
+  `mkfifo`, `openat`, `fstatat`, `unlinkat`, `mkdirat`, `renameat`,
+  `fchown`, `futimens`, `dup`. A caller that checks for `-1` or `< 0`
+  reads every one of those failures as success: `dup(999)` "returns
+  descriptor 9".
+- Cause: one object in the SDK's `libc.a`, `syscalls.o`, defines 233
+  functions as a bare system call with no check of the carry flag, which
+  is how the kernel says "this failed". The functions the console's own
+  `libkernel` exports (`open`, `stat`, `read`, `write`, `rename`, …)
+  are not affected. The 233 include `fork`, `vfork`, `wait4`, `ppoll`,
+  `setsid` and `ptrace`.
+- Fix tried: an object with the same 233 names, each checking the carry
+  flag and setting `errno`, generated from the SDK's own list and linked
+  ahead of `libc.a`. With it, **45 of the 47 answer the usual way**.
+- The two left are the kernel's own answer: `utimensat` fails with
+  `EACCES` and `futimens` with `ESRCH` whatever they are given. A program
+  has to use `utimes`, `futimes` and `lutimes` instead.
+- The corrected stubs and their generator are in the port's repository
+  (`ps5-node-port`, `kit/`). Reported to the SDK project as
+  [ps5-payload-dev/sdk#97](https://github.com/ps5-payload-dev/sdk/issues/97).
+
+## p23_procinfo — What a Process Can Learn About Itself
+
+Read-only, this process only.
+
+- Process record (`kern.proc.pid`): the kernel's record is 1096 bytes,
+  the SDK's `struct kinfo_proc` 1088. Asking with the SDK's size fails
+  with `ENOMEM`; asking for the size first works, and `ki_pid`,
+  `ki_ppid`, `ki_comm` ("payload.elf") and `ki_rssize` read sensibly.
+- Memory in use: `ki_rssize` said 3872 KiB before and after the probe
+  touched 64 MiB from `malloc`, and `getrusage` the same. **Memory from
+  `malloc` is not counted in the process's resident size**, so a runtime
+  that reports its memory from these figures under-reports.
+- Pages are 16 KiB (`getpagesize`).
+- Load average: none. `sysctl vm.loadavg` fails with `ENOENT` and
+  `getloadavg` returns -1.
+- Host name: empty.
+- User database: `getpwuid(1)` finds nothing.
+
+## Node.js 24.11.1 — First Steps of the Build
+
+On the PC only. What ran on the console is in the sections after this
+one.
+
+- Node 24.11.1 bundles V8 13.6 and libuv 1.51.0, the same libuv as above.
+- Node's `configure` accepts `--dest-os=freebsd --cross-compiling` with
+  the SDK's compiler as the target compiler and the PC's clang for the
+  tools that run during the build. Its build files assume that those
+  tools and the result are for the same system, so two of them
+  (`tools/v8_gypfiles/v8.gyp`, `deps/uv/uv.gyp`) were changed to build
+  the tools for Linux.
+- V8's base library (`v8_libbase`) and libuv then compile for the console
+  with no change to V8's source, given one stand-in header
+  (`<malloc.h>`, which the console's C library refuses).
+- V8's configuration in Node: the sandbox is off and pointer compression
+  is off, so nothing asks for the 16 GiB reservation the console refuses
+  (probe 20). WebAssembly's guard regions were not looked at yet.
+- Node's ninja generator fails for a cross build ("multiple rules
+  generate ... js_protocol.stamp"); the default make generator works.
+  `GYP_DEFINES=host_os=linux` is needed alongside the two changed files.
+- The SDK's compiler refuses the `preserve_most` calling convention V8
+  uses for a few slow paths; it is switched off for the console in
+  `deps/v8/include/v8config.h`, one line.
+- For a target system V8 has no name for, `V8_TARGET_OS_LINUX` ends up
+  defined on the PC, and defined empty, so `#if V8_TARGET_OS_LINUX` in
+  two WebAssembly files does not preprocess for the PC-side tools. They
+  were changed to `#ifdef`/`defined()`.
+- The PC-side `mksnapshot` needs `-latomic`; Node's build files add it
+  only when the target is Linux.
+- The final link asks for `-lutil -lkvm -lm`, which the SDK does not
+  have (its C library carries the math functions), and for two functions
+  the SDK declares but does not provide, `dl_iterate_phdr` and
+  `initgroups`. The port's kit supplies empty libraries and the two
+  functions.
+- Two things about the build itself: gyp's Makefile tests `ifdef V`, so
+  `V=0` still means verbose; and the rule that archives V8's largest
+  library puts about 900 absolute object paths in one shell argument,
+  which Linux caps at 128 KiB, so the tree must live under a short path
+  (or be built through a short symbolic link with `builddir_name=`).
+- With those the whole tree builds and links: about 4,000 object files
+  and a `node` of 79 MB (no OpenSSL, no ICU, no inspector).
+
+## p24_vmhint — Address Hints and Trimming a Mapping
+
+Run through the daemon, once, after V8 stopped on the console with
+"MemoryChunk allocation failed during deserialization". About thirty
+system calls on the probe's own process, on at most 1 MiB. The console
+answered before and after.
+
+- `mmap` with a suggested address (no `MAP_FIXED`): at `0x40000000`,
+  `0x100000000` and `0x1000000000` (64 GiB) the console gave exactly that
+  address ✅; at `0x800000000` it gave the next page ✅. At
+  `0x10000000000` (2^40) and every larger value tried, up to
+  `0x3ffff0000000`, it failed with `ENOMEM` ❌, for no-access and for
+  read-write mappings alike. Nothing between 2^36 and 2^40 was tried.
+- So on this console a hint the kernel cannot honour is an error, not a
+  suggestion. V8 picks random hints up to 2^46 on x64, which is why its
+  first allocation failed.
+- Handing back the start and the end of a mapping with `munmap` while
+  keeping the middle ✅, then `mprotect` on the kept part to read-write
+  (written to), read-only and no access ✅.
+
+## V8 13.6 — First Run on the Console
+
+A small embedder (`v8_hello`, in the port's repository) that starts V8,
+runs ten short scripts and prints what each returns. Run through the
+daemon as an ELF job, one run per line below; the console answered
+before and after each. V8 is the one inside Node 24.11.1 (13.6.233.10),
+built as described above: sandbox off, pointer compression off.
+
+| Run | Result |
+|---|---|
+| `--jitless`, V8 unchanged | Stops in `V8::Initialize`: "Check failed: 0 == address % CommitPageSize()" in `OS::SetDataReadOnly`. V8 write-protects its flags, which it aligns to `kMinimumOSPageSize`, 4 KiB on x64; the console's pages are 16 KiB. |
+| `--jitless --no-freeze-flags-after-init` | Gets past that, then "Fatal JavaScript out of memory: MemoryChunk allocation failed during deserialization". Cause: the address hints (probe 24). |
+| same, with the hint range changed | All scripts run: arithmetic, strings, JSON, a regular expression, 200,000 objects, BigInt, typed arrays, `Date`. `fib(30)` in 122 ms in the interpreter. `WebAssembly` is not defined, as expected without a JIT. |
+| `--no-freeze-flags-after-init` (JIT on) | All scripts run, WebAssembly included (a module compiled and called). `fib(30)` in 15 ms. Heap limit V8 chose: 1592 MiB. |
+
+- Two changes to V8 made it work, both in `src/base`: hints are kept
+  between 32 and 64 GiB and a failed hinted `mmap` is tried again without
+  a hint (`platform-posix.cc`); and `kMinimumOSPageSize` is 16 KiB for
+  the console (`build_config.h`). The second one is written but was not
+  on the console yet when this was recorded: the runs above used the
+  flag instead.
+- The startup snapshot is made on the PC, whose pages are 4 KiB, and it
+  loads on the console as it is.
+- Not measured: which CPUs the runs landed on (half of them run at a
+  quarter speed), anything under memory pressure, WebAssembly beyond one
+  tiny module, more than one isolate.
+
+## Node.js 24.11.1 — First Run on the Console
+
+`node` as an ELF job. A payload gets no arguments and no environment, so
+the port's `node_main.cc` reads them from a text file on the console
+(`/data/ps5-node/args`, one argument per line) and by default starts
+Node without its signal handlers and without raising the open file
+limit. Two runs, the console answering before and after each. This build
+has no OpenSSL, no ICU and no inspector.
+
+- `node -e 'console.log(...)'` printed
+  `hello from node v24.11.1 freebsd x64 2`, exit code 0.
+- A tour script, 18 checks, 16 pass:
+  - ✅ `process` (pid, cwd `/`, 0 environment variables; `execPath` is
+    just `node`), `os` (16 CPUs, 8.0 GiB; `hostname` is empty and
+    `userInfo`/`homedir` throw, as probe 23 predicted), timers and
+    promises (a 50 ms timer took 51.4 ms), `fs` sync and async with
+    streams (4 MiB written, piped and read back in `/data`), gzip and
+    brotli, a TCP echo and an HTTP server on loopback reached with
+    `http.get` and with `fetch`, `dns.lookup('localhost')`, a worker
+    thread, WebAssembly, dynamic `import()`.
+  - ❌ `crypto` and a check that touches `globalThis.crypto`:
+    `ERR_NO_CRYPTO`, because this build left OpenSSL out.
+- Node was 0.13 s old when the script started (no startup snapshot), and
+  used 70 MiB (resident) at that point.
+- Three CPU-bound checks, one run each, next to the same Node version on
+  the PC that built it (a desktop, 12 threads). One run is not a
+  benchmark, and which console CPUs it used is not known:
+
+  | Check | Console | PC |
+  |---|---|---|
+  | `fib(35)` | 132 ms | 103 ms |
+  | Sort 1,000,000 doubles | 110 ms | 80 ms |
+  | JSON round trip, 5.7 MiB | 229 ms | 92 ms |
+
+- Each run took about 15 s end to end, nearly all of it sending the
+  79 MB file to the console; the script itself ran in 1.4 s.
+- Not run in this first pass: anything that starts a process
+  (`child_process`), sends a signal, or Node's default start-up (signal
+  handlers, raising the open file limit). The next section has the
+  start-up and one spawn; sending signals is still not run.
+- Not measured: HTTPS and anything else that needs OpenSSL, `Intl`, npm
+  packages, long runs, memory growth, many workers, the inspector.
+
+## Node.js 24.11.1 — Default Start-up and One Spawn
+
+Run 2026-12-24 with the owner's agreement, each once, with the same
+binary as the section above. The daemon answered before and after each
+run, with the same free memory.
+
+- A read-only run first, for the limits Node sees (from
+  `process.report`): open files 13,952 soft and hard, processes 1,604,
+  stack 2 MiB, data segment 32 GiB, address space unlimited.
+- **Default start-up** (the launcher lines `--ps5-signals` and
+  `--ps5-rlimit`): Node starts and runs as before. It resets the
+  dispositions of signals 1 to 31 in its own process and installs its
+  SIGINT and SIGTERM handlers. It changes no limit: the open-file limit
+  is already at its maximum, so the code that raises it has nothing to
+  do. Whether the handlers work was not tested; no signal was sent.
+- **One `child_process.spawn`** of an ELF built for the console
+  (`/data/ps5-worker/job_exit7.elf`, mode 755):
+
+  ```
+  [9 ms] calling spawn
+  [25 ms] spawn returned, child pid undefined
+  [27 ms] event error: ENOENT spawn /data/ps5-worker/job_exit7.elf errno -2
+  [32 ms] event close: code -2, signal null
+  [2139 ms] after: file ok, worker 42, rss 77 MiB
+  ```
+
+  - `fork` works from Node, a process with several threads and JIT
+    memory: the child was created, failed to become the program, told
+    the parent why and exited; the parent collected it.
+  - The kernel refuses the program, as in probe 18. The error that
+    reaches JavaScript is `ENOENT`, not the "Exec format error" probe 18
+    got from `execve`. Likely cause, not checked: libuv calls `execvp`,
+    which after "Exec format error" tries the file as a shell script,
+    and there is no shell.
+  - Node went on working afterwards: a file written and read, a worker
+    thread started and answered.
+- What it means: stock `child_process` (`spawn`, `exec`, `fork`) cannot
+  start anything on the console. Parallel work inside Node has to use
+  worker threads, which work. Starting a second Node would need a
+  change in how libuv starts a child (`fork` without `execve`, or the
+  ELF loader); neither was tried.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to
@@ -657,6 +969,23 @@ know:
     child cannot become another program with `execve`
 12. Reserve 4 GiB of address space, aligned, and switch pages in it
     between writable and executable; a 16 GiB reservation is refused
+13. Run libuv's event loop: 298 of the 335 tests of its suite that were
+    run pass
+14. Run V8 with its JIT and WebAssembly, and Node.js 24 on top of it:
+    files, timers, TCP, HTTP, worker threads (a build without OpenSSL and
+    ICU, with a handful of small changes to V8)
+
+What a payload cannot do, as far as measured:
+1. Make symbolic links, hard links, named pipes or Unix sockets on a path
+   in `/data/`, the only writable place with room
+2. Turn a child process into another program with `execve`; Node's
+   `child_process` fails for the same reason
+3. Trust 233 of the SDK's C functions to report failure, unless it links
+   corrected ones
+4. Learn its own path, a host name, a user's home directory or a load
+   average from the system
+5. Ask for memory at a suggested address of 2^40 or above: the call
+   fails instead of falling back to another address
 
 What a payload has to do itself: give way. Threads are FIFO, so a busy
 thread that never sleeps keeps equal and lower threads off its CPU for as
