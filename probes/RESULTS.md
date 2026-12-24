@@ -403,6 +403,28 @@ Tried from one payload on another, the probe's own `job_spin.elf`:
   near its exit), and only with the console's owner knowing that it may
   crash again.
 
+## Daemon 0.5.1 — After the Restart
+
+`make console-test` right after the console was restarted and jailbroken
+again, with the daemon as one of the first payloads (pid 86): 35 cases
+passed, among them status answered with all 16 connections taken.
+
+| What | Result | Before the restart (0.4.0 figures above) |
+|---|---|---|
+| 30-million-iteration `Math.sqrt` loop, one job | 3.0 s | 3.6 to 4.2 s |
+| 4 jobs at once | 3.5 times the work of one job; slowest job 0.85 | 2.7 to 2.8 times; 0.65 to 0.68 |
+| 8 jobs at once | 4.8 times; slowest job 0.38 | 4.5 to 4.8 times; 0.53 to 0.54 |
+| 16 jobs at once | 6.6 times; slowest job 0.30 | 7.2 to 7.4 times; 0.41 to 0.44 |
+| Slowest status call while jobs ran | 17 ms | 29 to 140 ms |
+| Upload and download of 8 MiB | 8 MiB/s each | 9 and 6 MiB/s |
+
+One run. A job alone is a third faster than late in the previous session,
+which fits the note above that jobs had slowed down as that session went
+on; whether the cause is the console's uptime or the other payloads that
+were running then is not known. The ratios for 8 and 16 jobs are against
+that faster single job, so in absolute terms they did more work than
+before, not less.
+
 ## Summary
 
 What a payload can do on this console, as far as this project needed to

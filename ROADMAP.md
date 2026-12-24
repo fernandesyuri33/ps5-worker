@@ -290,9 +290,8 @@ In suggested order:
    jobs". Until then: an ELF job should not keep more than 3 threads busy
    for long.
 7. **Answer `status` when all 16 connections are taken.** Done in daemon
-   0.5.1 on the PC: beyond the 16 connections that run jobs, 4 more are
-   accepted for status and shutdown only. Not yet run on the console (one
-   case in `make console-test` waits for it).
+   0.5.1 and validated on the console: beyond the 16 connections that run
+   jobs, 4 more are accepted for status and shutdown only.
 8. **Find out why the listening socket dies** (decision 10). The daemon
    recovers, but the trigger is unknown.
 9. **Look into the slow CPUs and into what runs at priority 750.** CPUs 0 to 7 run at a quarter speed at the
