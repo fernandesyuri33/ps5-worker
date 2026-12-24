@@ -453,6 +453,15 @@ the other three when it ended), with a foreground job answered in 14 ms
 in between; a second job that never ends was stopped, and the daemon then
 counted no job running.
 
+## Native Code Against a Script, Roughly
+
+From figures already above, same console, same session: one thread of
+`job_spin` did 8,517 to 8,542 chunks of 20,000 square-root iterations in a
+second, about 170 million iterations a second. The script loop used
+throughout (30 million `Math.sqrt` iterations) took 2.7 to 3.0 s, 10 to 11
+million a second. Native code is about 15 times faster. The loops are not
+the same code, so take it as an order of magnitude.
+
 ## Daemon 0.5.1 — After the Restart
 
 `make console-test` right after the console was restarted and jailbroken

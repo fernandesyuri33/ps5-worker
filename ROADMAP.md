@@ -3,6 +3,12 @@
 What is built, what is next, and what still needs a console switched on.
 Last updated 2026-12-24.
 
+**The project is paused as of 2026-12-24**, with phases 0 to 5 done and
+validated on the console and phase 6 not started. The README says why. To
+pick it up again, start at "Phase 6" and at the open questions under
+"Phase 5"; "After each console restart" has the steps to get a console
+ready.
+
 ## Goal
 
 AI agents on the PC send work to the PS5 over the LAN and get the result
@@ -24,7 +30,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 3 | MCP server: `ps5_run`, `ps5_job`, `ps5_upload`, `ps5_download`, `ps5_status` | Done, validated against the console |
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
-| 6 | Real compute: native-speed jobs | Not started |
+| 6 | Real compute: native-speed jobs | Not started; parked with the project |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
 console. Phases 5 and 6 are what turns a working pipeline into something
@@ -320,7 +326,31 @@ console.
    functions do, is unknown. Nothing here was tried: changing a system-wide
    CPU mode is not something to do blindly.
 
-### Phase 6 — Real compute — not started
+### Phase 6 — Real compute — not started, parked
+
+Where it stands. Native code already runs: `ps5_run` with `elf_path` takes
+an ELF built on the PC. One thread of the native test job (`job_spin`)
+does about 170 million square-root iterations a second, against 10 to 11
+million for a similar loop in a script, so native code is roughly 15
+times faster than a script on the same console. The two loops are alike,
+not identical, and neither was compared with Node on a PC. What phase 6
+would add first is convenience: the agent sends C source instead of a
+built ELF. That is about one working session. The other two candidates
+below are days to weeks, with the porting effort unknown.
+
+Also looked at when the project was parked, and left out:
+
+- **Network access for scripts.** Scripts have none by design, not because
+  the console lacks it: the daemon talks TCP and an ELF job can open
+  sockets. Outbound connections from the console to the internet were
+  never tested. HTTPS for scripts would need a TLS library in the daemon.
+- **Node.js on the console.** It would take a port of Node to run as a
+  payload. JIT memory is available (probe 2); everything else about that
+  port is unknown. Without it, nothing that needs Node, npm or a browser
+  runs here.
+- **Running language models.** On the CPU it looks feasible as a native
+  job, within the 8 GiB a payload gets; not measured. A payload has no
+  known usable access to the GPU for computation; not investigated.
 
 The goal is jobs that run at native speed, so that sending work to the
 console is faster than running it on the PC. Phase 4 showed what there is

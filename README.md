@@ -19,10 +19,32 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
   long job can run in the background while the agent reads its output as
   it is produced.
 
-**Status: early, and working.** The daemon, JavaScript jobs and the MCP
-server are validated on a console (firmware 14.10). [ROADMAP.md](ROADMAP.md)
-has the phases, what works today, the design decisions and what comes next;
-[probes/RESULTS.md](probes/RESULTS.md) has what was measured.
+**Status: working, and paused since 2026-12-24.** Everything described
+here is built and validated on a console (firmware 14.10). Development is
+on hold: see "Why this exists, and why it is paused" below.
+[ROADMAP.md](ROADMAP.md) has the phases, what works today, the design
+decisions and what would come next; [probes/RESULTS.md](probes/RESULTS.md)
+has what was measured.
+
+## Why this exists, and why it is paused
+
+The idea was to put idle hardware to work. The console is a capable x86-64
+machine that I rarely play on, and I hoped it could help with what I do
+every day, which is programming with AI agents, instead of sitting unused.
+
+The project did what I wanted from it: it explored what a jailbroken PS5
+can offer to agents, and the result works. What it showed is that the
+console, running payloads on its own system software, cannot take the
+load that matters most to me: TypeScript development, tests and
+deployments, all of which need Node.js, and Node does not run there. What
+the console can run, sandboxed scripts and native code, I have no
+immediate use for. So the project is parked, not abandoned. Whether I come
+back to it depends on that need appearing.
+
+If it is useful to you, or you want to take it further, you are welcome:
+open an issue or a pull request on GitHub. The roadmap lists the open
+questions and the next phase, native-speed jobs, which is where the
+console's processor would start to pay off.
 
 ## What it is for
 
