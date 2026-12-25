@@ -599,9 +599,38 @@ Cheapest step first; each one decides whether the next is worth doing.
      as WebAssembly on one thread; more test threads do not help, and
      more bundler threads crash this rolldown version on a PC too.
      Installed flat with npm, sent as one archive.
-   - [ ] An application of the same workspace: a thousand test files,
-     path aliases between libraries, a database or a browser-like
-     environment. Not tried.
+   - [x] An application of the same workspace, unit tests only
+     (2026-12-25): 1,004 test files, 9,456 tests, three libraries
+     imported through path aliases. 95 files skip themselves for lack
+     of a database; of the other 909, 894 pass on the console and 897
+     on the PC. With another homebrew application open on the console
+     the suite takes 224 to 232 s, against 112 s on the PC as the
+     monorepo runs it: twice as long. The three files that fail only on
+     the console: one starts `node` as a child process, one rewrites a
+     file 600 times under a 5 s limit (6.2 s on `/data`), one reaches a
+     database on `localhost` that only the PC has. Needs a fresh thread
+     per file: with one reused thread 78 files fail, on a PC too.
+     Details in `tests/app/README.md` of the port.
+   - [ ] Node ignores the environment on the console (`TMPDIR`,
+     `NODE_OPTIONS`, the home directory): a payload has a real user id
+     of 1 and an effective one of 0, which Node takes for a set-uid
+     program. `os.tmpdir()` answers `/tmp`, which does not exist there.
+     To fix in the Node patch; a preload stands in for now.
+   - [x] One command that sends only the changed files of a project to
+     the console, runs its tests and brings the result back
+     (2026-12-25): `ps5-vitest`, in `cli/` of the port, for any project
+     with vitest and vite 8 or later. It builds the project's packages
+     for the console on the PC, keeps a record on the console of what
+     it sent, shows vitest's output with the PC's paths and returns
+     vitest's JSON results and an exit code (3 means the console is
+     unavailable, so a caller can fall back to the PC). The same
+     application through it: 11,341 files sent once in 103 s, the same
+     pass counts as by hand in 231 s, and a run of one folder with
+     nothing changed in 3.0 s for the whole command. `ps5-vitest
+     pause` keeps every run on the PC off the console while its owner
+     uses it. Details in `cli/README.md` of the port.
+   - [ ] The same application's database tests, the workspace's front
+     ends (a browser-like environment) and type checking. Not tried.
    - [ ] A newer rolldown WebAssembly build, where the bundler may use
      more than one thread.
    - [x] What switches the console between its two speeds (2026-12-25,
@@ -623,10 +652,11 @@ Cheapest step first; each one decides whether the next is worth doing.
 
 Steps 1 to 4 were probes and step 5 a library; steps 6 and the first
 part of 7 took one day more. What is left of step 7 is the unknown part:
-a Node that runs two libraries' tests is not yet a Node that runs a real
-project's suite. For this kind of work the console is five times slower
-than the PC with nothing open and under twice as slow with an
-application open, so what it saves is mostly the PC's noise.
+a Node that runs one application's unit tests is not yet a tool an
+agent can call, and nothing but unit tests has run. For this kind of
+work the console takes five to eight times the PC's time with nothing
+open and about twice with an application open, so what it saves is the
+PC's noise, not time.
 
 Known in advance, not tested: the native binaries the monorepo's tools
 bring (esbuild, swc, rollup, lightningcss, oxc-resolver) are published

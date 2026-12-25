@@ -1472,6 +1472,92 @@ ENOSYS`. A first version of the change returned without initialising
 the handle and Node aborted in `uv_close` (exit 137); the second
 initialises it, as libuv's other error paths do.
 
+## Node Port — A Whole Application's Unit Tests Under vitest
+
+2026-12-25, daemon 0.8.0. One application of the same private monorepo
+with the three libraries it imports through path aliases: 1,004 test
+files, 9,456 tests; 95 files skip themselves for lack of a database,
+909 run. A fresh thread per file, the bundler's WebAssembly build on
+one thread. Details and the command: `tests/app/README.md` in the
+port's repository.
+
+| Run | vitest reports | Files passed / failed | Tests passed / failed |
+| --- | --- | --- | --- |
+| PC, native bundler, 6 child processes | 111.96 s | 897 / 12 | 9,079 / 16 |
+| Console, 4 threads, started slow, application opened part way | 288.47 s | 891 / 18 | 9,057 / 38 |
+| Console, 4 threads, application open behind the home screen | 231.56 s | 891 / 18 | 9,057 / 38 |
+| Console, 5 threads, same state | 224.32 s | 891 / 18 | 9,057 / 38 |
+| Console, 5 threads, same state, `os.tmpdir()` pointed at `/data` | 227.83 s | 894 / 15 | 9,075 / 20 |
+
+- **Twice the PC's time in the fast state** (probe 30 read 158 to
+  161 ns per random read before and after each run). The whole command
+  takes 1 to 5 s more than vitest reports.
+- The 12 files failing on the PC check parts of the monorepo that were
+  not copied; they fail the same way on the console.
+- **Three files fail only on the console.** One starts `node` as a
+  child process (`ENOSYS`). One rewrites a small file 600 times, write
+  then rename, under a 5 s limit: 6.2 s on `/data`, 0.45 s on the PC;
+  it passes with a longer limit. One has two tests that reach a
+  database on `localhost`; they fail on the PC as well when the port
+  is pointed at a closed one.
+- A fifth thread gains almost nothing. One reused thread is not an
+  option here: 78 files fail that way on the PC.
+- No whole run in the slow state. Two small folders, one thread:
+  29.6 s on the console (21 s in the bundler) against 2.83 s on the PC
+  with the native bundler and 3.67 s with the WebAssembly one.
+- After the runs: CPU 50 to 53 °C, SoC 49 °C, the daemon answering
+  with the same process.
+- Unpacking the copy's 16,944 files on `/data`: 155 s, 109 files a
+  second.
+
+**A payload's user ids make Node ignore the environment.** In a Node
+payload `getuid()` is 1 and `geteuid()` is 0 (both group ids are 1).
+Node reads `TMPDIR`, `NODE_OPTIONS` and the home directory only when
+the two user ids match, so on the console it reads none of them, and
+`os.tmpdir()` answers `/tmp`, which does not exist there. Three more
+test files failed for that until a preload overrode `os.tmpdir()`.
+
+## Node Port — One Command For A Project's Tests (`ps5-vitest`)
+
+2026-12-25, daemon 0.8.0, another homebrew application open behind the
+home screen (probe 30: 158 to 160 ns a random read before the runs,
+3.44 GHz after). `ps5-vitest`, in `cli/` of the port's repository,
+sends the files of a project that changed, runs vitest on the console
+and brings the results back. One run per line.
+
+| Project | Run | Files sent | The job on the console | Whole command |
+| --- | --- | --- | --- | --- |
+| Demo, 9 test files, 51 tests | first | 418 in 6.0 s | 2.7 s | 8.8 s |
+| Demo | nothing changed | 0 | not noted | 2.8 to 2.9 s |
+| A copy of the demo | two files changed | 2 in 0.4 s | 3.2 s | 3.7 s |
+| The application above, 5 threads | first | 11,341 (28.9 MiB packed) in 103 s | 234 s (vitest reports 230.98 s) | 337 s |
+| The application, one folder, 2 test files | nothing changed | 0 | 2.6 s (vitest reports 0.96 s) | 3.0 s |
+
+The same files of the application on the PC, through the tool's
+`--local` (5 threads, the WebAssembly bundler): vitest reports 92 s,
+the whole command 98 s.
+
+- **Same result as by hand**: 894 files pass and 15 fail on the
+  console (9,075 tests pass, 20 fail), against 899 and 10 in the PC
+  run of the same files. The application had 9,501 tests by then.
+- The five files that fail only on the console: three start `node` as
+  a child process (one did in the hand-made copy, where 12 files
+  failed on the PC instead of 10), one
+  reaches the database on `localhost`, one is the 5 s file-rewrite
+  limit.
+- 11,341 files instead of the hand-made copy's 16,944: the tool leaves
+  out type declarations, source maps and READMEs of the packages.
+  Unpacking: 103 s against 155 s.
+- With nothing changed, everything but the job takes 0.4 s: the PC
+  compares the project's files with its record of what it sent, and
+  the console is asked only for a 20-character id.
+- A second run started while one was on the console waited for it. The
+  command exits 3 in 0.3 s when the daemon does not answer.
+- After the runs: CPU 51 to 52 °C, SoC 49 °C, the daemon answering
+  with the same process, no job left.
+- Not measured: the slow state through the tool, a project with a
+  browser-like environment, stopping a run half-way.
+
 ## p30_speedstate — What the Slow State Is Slow At
 
 2026-12-25, 00:25, daemon 0.8.0, console in the slow state (no
@@ -1559,7 +1645,12 @@ each, processor at 44 to 46 °C.
   known.
 
 The follow-up probe ten minutes after closing gave 3.08 to 3.13 GHz,
-274 to 276 ns and 7.3 to 7.7 GiB/s: still the middle level.
+274 to 276 ns and 7.3 to 7.7 GiB/s: still the middle level. Twenty
+minutes after closing (00:54) it gave 2.99 to 3.07 GHz, 604 to 606 ns
+and 2.8 to 3.0 GiB/s: the slow level again. So this time the middle
+level lasted between ten and twenty minutes; on 2026-12-24 it lasted
+about an hour after a longer session. Nothing ran on the console
+between the two readings except one clock-table read at 00:47.
 
 **The clock tables, read once** (`p30_clock.elf`, 00:47, with the
 owner's ok, thirteen minutes after the application was closed, middle
@@ -1625,8 +1716,9 @@ know:
 15. Tell which job it is: its standard output is the daemon's connection
     to the loader, and the port of the other end names it. That is how a
     job gets arguments
-16. Run the TypeScript 5.9 compiler under that Node, and a small
-    package's vitest tests in one, two or four test threads
+16. Run the TypeScript 5.9 compiler under that Node, and under vitest
+    the unit tests of a whole application (909 test files, 894 passing
+    against 897 on a PC) in twice the PC's time in the fast state
 17. Map about 6.8 GiB in all, reserved or used, when the console chooses
     the addresses; write and keep at least 3 GiB of it
 18. Allocate from several threads at full speed, with an allocator of
