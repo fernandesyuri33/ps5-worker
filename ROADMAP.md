@@ -34,7 +34,7 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 | 4 | Console validation of phases 2 and 3 | Done on 2026-12-24 |
 | 5 | Practical for daily use: get files back, control ELF jobs, autostart | Done; three questions about the console stay open |
 | 6 | Real compute: native-speed jobs | Not started |
-| 7 | Node.js on the console | Under way: Node 24 runs on the console from a stored binary, each job with its own arguments, with crypto, HTTPS and `Intl`; the TypeScript 5.9 compiler runs, and vitest runs a small package in up to four test threads; a real project still open |
+| 7 | Node.js on the console | Under way: Node 24 runs on the console from a stored binary, each job with its own arguments, with crypto, HTTPS and `Intl`; the TypeScript 5.9 compiler runs, vitest runs a real application's unit tests, and since 2026-12-25 the same Node runs as an application of its own (`app/`) in about the PC's time; daily use still open |
 
 Phases 0 to 4 are the original scope of the project: agents can use the
 console. Phases 5 and 6 are what turns a working pipeline into something
@@ -225,6 +225,15 @@ tests after that point report "lost the daemon": redeploy with
     no shared state between jobs, and a job that ignores the file works
     as before. The ELF itself is read from `/data/` (`PS5D_EXEC_FILE`),
     so a large program crosses the network once and not on every run.
+14. **Heavy Node jobs run in an application, not in a payload.** The
+    console gives a payload about 1.3 GB of real memory while an
+    application is open, and moves the rest to its disk; an application
+    gets about 12 GB. So the Node of phase 7 is also linked as a
+    homebrew application (`app/`). An application must not end by
+    itself, so it takes one job, answers, and has the console load it
+    again, which gives every job a fresh process. The daemon stays: it
+    moves files, reports status and runs everything when the
+    application is closed.
 
 ## Phases
 
@@ -629,8 +638,12 @@ Cheapest step first; each one decides whether the next is worth doing.
      nothing changed in 3.0 s for the whole command. `ps5-vitest
      pause` keeps every run on the PC off the console while its owner
      uses it. Details in `cli/README.md` of the port.
-   - [ ] The same application's database tests, the workspace's front
-     ends (a browser-like environment) and type checking. Not tried.
+   - [ ] The same application's database tests and the workspace's front
+     ends (a browser-like environment). Not tried.
+   - [x] Type checking (2026-12-25): the workspace's 12 projects in
+     51 s, in the application below. A payload cannot do it: it has
+     about 1.3 GB of real memory while an application is open, and the
+     larger projects need more.
    - [ ] A newer rolldown WebAssembly build, where the bundler may use
      more than one thread.
    - [x] What switches the console between its two speeds (2026-12-25,
@@ -642,21 +655,24 @@ Cheapest step first; each one decides whether the next is worth doing.
      3.5 s for the command (4.6 s and 7.5 s with nothing open, 1.0 s
      and 1.3 s on the PC). Closing the application does not drop the
      speed at once.
-   - [ ] How to hold the fast state on purpose. Decided (25/12/2026):
-     ps5-worker becomes a homebrew application of its own, later; until
-     then an application is left open while agents use the console. Not
-     measured: whether any application does it, how long the speed
-     lasts after closing, fan noise and power in the fast state, and
-     which clocks move (the clock tables were read once, in one state;
-     see probe 30).
+   - [x] An application of our own (decided and built on 2026-12-25):
+     "PS5 Worker", in `app/`, runs the same Node with an application's
+     memory (about 12 GB) and cores, and being open it also holds the
+     fast state. The application's whole unit suite takes 113 s with
+     eight threads, 120 s from behind the home screen, against 227 to
+     235 s as a payload and 112 s on the PC. It runs one job at a time
+     and starts itself again after each. `ps5-vitest` uses it when it
+     is open, and `ps5-tsc`, also in `cli/` of the port, needs it.
+     Measurements in `probes/RESULTS.md`.
+   - [ ] What the application leaves open: hours of use, a game opened
+     while a job runs, fan noise and power, and starting it without the
+     controller. Nobody else has built it yet.
 
 Steps 1 to 4 were probes and step 5 a library; steps 6 and the first
-part of 7 took one day more. What is left of step 7 is the unknown part:
-a Node that runs one application's unit tests is not yet a tool an
-agent can call, and nothing but unit tests has run. For this kind of
-work the console takes five to eight times the PC's time with nothing
-open and about twice with an application open, so what it saves is the
-PC's noise, not time.
+part of 7 took one day more. For this kind of work a payload takes five
+to eight times the PC's time with nothing open and about twice with an
+application open; our own application takes about the PC's time. What it
+saves is the PC's processor, and with it the noise, not time.
 
 Known in advance, not tested: the native binaries the monorepo's tools
 bring (esbuild, swc, rollup, lightningcss, oxc-resolver) are published

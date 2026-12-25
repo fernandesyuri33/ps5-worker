@@ -1673,6 +1673,69 @@ privileges; the console answered afterwards, processor at 44 °C.
   nothing open for a long time and with an application open is what
   would show which clocks move with the state. Not done.
 
+## "PS5 Worker" — Node.js as an Application of Its Own (`app/`)
+
+2026-12-25, firmware 14.10. The Node 24.11.1 of the port, linked as a
+homebrew application instead of a payload. The owner opened it with the
+controller; jobs reach it on port 9079. The tests and the types are those
+of the application and workspace measured above; the PC's figures were
+taken the same day.
+
+| Work | Application, in front or not noted | Behind the home screen | Payload | PC |
+| --- | --- | --- | --- | --- |
+| Unit suite: 918 test files, 9,470 tests, all pass; 96 files skipped | 113 s, 8 threads | 120 s | 227 to 235 s | 112 s |
+| Types of 12 projects, 6 or 8 at a time | 50.9 s | 51.6 s | the four largest do not fit in memory | 50 s |
+| Types of 12 projects, 4 at a time | 58 s | not measured | | |
+| `node` printing one line | 0.10 s | not measured | 0.9 s | not measured |
+
+- Processor at 51 °C after the first runs and 58 to 60 °C after the ones
+  behind the home screen. The daemon kept answering with the same process.
+- Peak memory: 7 to 9 GB for the types, 5.5 GB for the tests.
+- Eight workers doing one computation each take as long as one.
+- After each job the application loads itself again
+  (`sceSystemServiceLoadExec`): about 2 s with nobody on the port.
+
+**What an application gets.** Measured with a small one first:
+
+- 12,480 MiB of "direct" memory, 8 GiB of it mapped and written in one go,
+  and only a few hundred MiB of the ordinary kind (what `mmap` gives; the
+  amount is asked for in `param.json`). So `app/src/title-mem.c` builds
+  `mmap` on direct memory.
+- Executable memory: `mprotect` to read, write and execute on direct
+  memory works, one view, which is what V8 expects. Mapping it as
+  executable at once (0x80020016), plain `mmap` and the `sceKernelJit`
+  functions (0x80020001) do not work.
+- Pure computation over threads: 2 do 2.0 times the work of one, 4 do
+  3.97, 6 do 5.5, 8 do 6.1. The CPU mask has 13 CPUs.
+- 147 ns a random read and 3.47 GHz, the same behind the home screen.
+- Reserving 64 GiB of address space is refused.
+- `/data` can be read and written, with no extra privilege. User id and
+  effective user id are the same, so Node reads its environment.
+
+**What an application may not do**, and `app/src/title-missing.c` stands
+in for:
+
+- Read its own code. V8 keeps constants among its ready-made routines, so
+  the application copies those to memory that can be read and executed
+  (the `PS5_TITLE` part of the port's Node patch).
+- `getcwd`, `realpath`, `chdir` and relative paths.
+- `lstat`, `access`, `opendir` and `fdopendir`; folders are read with
+  `sceKernelGetdents`. `/data` itself does not answer `stat`.
+- `dup`, `dup2` and closing 0, 1 and 2, so output goes through a socket
+  pair.
+- Make a socket non-blocking the usual ways; socket option 0x1200 does.
+- End by itself: the console shows an error.
+
+**An application that does not open.** The console only says that it
+cannot start it; the kernel's log had `[rtld] found illegal segment
+header`. The template's converter took `.got` for the first section of its
+read-only-after-start segment, and with `.data.rel.ro` before it the
+segment came out misaligned. `app/template.patch` corrects it and
+`app/segments.py` checks for it.
+
+Not measured: hours of use, a game opened while a job runs, noise and
+power, more than one job at a time (it takes one).
+
 ## Smaller Facts Found on the Way
 
 - A program that faults ends with exit code 137 and no message. The kit
@@ -1723,6 +1786,9 @@ know:
     the addresses; write and keep at least 3 GiB of it
 18. Allocate from several threads at full speed, with an allocator of
     its own linked in
+
+An application of our own gets more: about 12 GB of memory, and the
+same tests in about the PC's time (see "PS5 Worker" above).
 
 What a payload cannot do, as far as measured:
 1. Make symbolic links, hard links, named pipes or Unix sockets on a path

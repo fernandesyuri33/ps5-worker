@@ -1,0 +1,13 @@
+--- a/tooling/native/sce_module_writer.cpp
++++ b/tooling/native/sce_module_writer.cpp
+@@ -838,7 +838,9 @@
+             continue;
+         copy_bytes(output, input.file_offset, input.data);
+     }
+-    const std::uint64_t relro_file = got.file_offset;
++    // .got is not always the first RELRO section: .data.rel.ro comes before it.
++    const std::uint64_t relro_file = got.file_offset - (got.address - relro_start);
++    require(relro_file % kPage == relro_start % kPage, "RELRO segment is not page aligned");
+     copy_bytes(output, relro_file + process_address - relro_start, process_parameters);
+     copy_bytes(output, relro_file + blocks_address - relro_start, blocks.data);
+     copy_bytes(output, dynamic_file_at(string_address), dynamic_strings);

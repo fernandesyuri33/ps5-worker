@@ -23,9 +23,11 @@ agent ──MCP──► mcp-server (PC, TypeScript) ──TCP 9078──► ps5
 and validated on a console (firmware 14.10). The current work is phase 7
 of the roadmap, Node.js on the console: Node 24 runs there from a
 binary stored on the console, each job with its own arguments, in a
-companion repository. It runs scripts, the TypeScript compiler and a
-small package's vitest tests in up to four test threads; no real project
-has run on it yet. The section "Why this exists, and why it is paused"
+[companion repository](https://github.com/fernandesyuri33/ps5-node-port).
+Since 2026-12-25 it also runs as a homebrew application of its own, "PS5
+Worker" (`app/`), which gets far more memory than a payload: the unit
+tests of a whole TypeScript application take 2 minutes there, about as
+long as on the PC. The section "Why this exists, and why it is paused"
 below was written on 2026-12-24, hours before that work began; it is
 kept as written and says why Node.js is the thing that matters.
 [ROADMAP.md](ROADMAP.md) has the phases, what works today, the design
@@ -139,6 +141,7 @@ behaviour is tested without a console.
 ## Project layout
 
 ```
+app/             — "PS5 Worker", a homebrew application that runs Node.js jobs; see app/README.md
 daemon/          — the job daemon (C), its tests and a CLI client (ps5ctl.py)
 mcp-server/      — the MCP server (TypeScript)
 probes/          — small payloads that check what the console allows; results in probes/RESULTS.md
@@ -162,6 +165,10 @@ This project stands on other people's work:
   Bellard, Charlie Gordon and the QuickJS-ng contributors (MIT). It is the
   JavaScript engine inside the daemon; an unmodified copy of version 0.19.0
   is in `vendor/quickjs/`, with its license.
+- **[ps5-native-app-boilerplate](https://github.com/drakmor/ps5-native-app-boilerplate)**
+  by BlackBearReloaded (GPL-3.0-or-later). The application in `app/` is
+  built with its converter and runtime module, and its start-up code,
+  linker script and screen drawing are adapted from it.
 - **[Model Context Protocol TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk)**
   (MIT) and **[Zod](https://github.com/colinhacks/zod)** (MIT), used by the
   MCP server.

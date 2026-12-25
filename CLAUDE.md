@@ -16,6 +16,12 @@ what is pending.
   `ps5ctl.py` (CLI client), `test_host.py`, `test_console.py`
 - `mcp-server/` — `src/protocol.ts` (protocol client), `src/index.ts`
   (tools), `test/`
+- `app/` — "PS5 Worker", a homebrew application that runs one Node.js job
+  at a time on port 9079. Built from a Node tree compiled with the
+  ps5-node-port repository; `app/README.md` has the build, the protocol
+  and what an application may not do. `app/src/demo_renderer.*`,
+  `app/src/title-crt.cpp` and `app/title.ld` come from a template: keep
+  their headers
 - `probes/` — payloads that check what the console allows (`p*.c`);
   findings go in `probes/RESULTS.md`. Also the small test jobs that the
   console tests run (`job_*.c`)
@@ -33,14 +39,17 @@ what is pending.
 - MCP server tests: `cd mcp-server && npm test` (needs `make host` first)
 - Deploy to the console: `cd daemon && make deploy`
 - Tests that need the console: `cd daemon && make console-test`
+- The application: `app/template.sh` once, then
+  `PS5_NODE_SRC=... app/build.sh`; its memory layer's test runs on the PC
+  with `app/test/mem-test.sh`
 
 ## Configuration
 
 The console's address is local configuration. It lives in `.env` at the
 repository root (not committed; `.env.example` is the template) or in the
 `PS5_HOST` environment variable. Never hard-code an address in source,
-tests or documentation. The ELF loader listens on port 9021 and the daemon
-on 9078.
+tests or documentation. The ELF loader listens on port 9021, the daemon
+on 9078 and the application on 9079.
 
 ## Conventions
 
